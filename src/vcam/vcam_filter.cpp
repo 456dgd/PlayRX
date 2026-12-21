@@ -160,8 +160,19 @@ public:
     }
     const auto *h = static_cast<const vcam::Header *>(_view);
     if (h->magic != vcam::kMagic) return false;
+    for (int tries = 0; tries < 4; ++tries) {
+      const long text_seq = h->text_seq;
+      if (text_seq & 1) continue;
+      char text[sizeof h->no_video];
+      std::memcpy(text, h->no_video, sizeof text);
+      MemoryBarrier();
+      if (h->text_seq != text_seq) continue;
+      if (text[0]) _no_video.assign(text, strnlen(text, sizeof text));
+      break;
+    }
     pilot.assign(h->name, strnlen(h->name, sizeof h->name));
-    if (!h->active || static_cast<int64_t>(GetTickCount64()) - h->written_ms > 1000) return false;
+    // With a 1 fps source, a late picture must not briefly flash the no-video card.
+    if (!h->active || static_cast<int64_t>(GetTickCount64()) - h->written_ms > 1250) return false;
     for (int tries = 0; tries < 4; tries++) {
       const long s1 = h->seq;
       if (s1 & 1) {
@@ -179,6 +190,7 @@ public:
     }
     return false;
   }
+  const std::string &no_video() const { return _no_video; }
 
 private:
   static void scale(const uint8_t *src, int sw, int sh, std::vector<uint8_t> &dst) {  // bilinear, into 640 x 480
@@ -208,10 +220,11 @@ private:
   void *_view = nullptr;
   ULONGLONG _retry = 0;
   std::vector<uint8_t> _raw;
+  std::string _no_video = "无画面";
 };
 
 // "Play RX Pilot 3 · no video" (and the pilot's name), drawn once with GDI
-void draw_card(int slot, const std::wstring &product, const std::string &pilot, std::vector<uint8_t> &out) {
+void draw_card(int slot, const std::wstring &product, const std::string &pilot, const std::string &no_video, std::vector<uint8_t> &out) {
   constexpr int W = vcam::kOutW, H = vcam::kOutH;
   BITMAPINFO bi{};
   bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -234,15 +247,16 @@ void draw_card(int slot, const std::wstring &product, const std::string &pilot, 
   FillRect(dc, &r, bg);
   DeleteObject(bg);
   SetBkMode(dc, TRANSPARENT);
-  HFONT big = CreateFontW(44, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-  HFONT small = CreateFontW(26, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-  std::wstring who;
-  if (!pilot.empty()) {
-    const int n = MultiByteToWideChar(CP_UTF8, 0, pilot.c_str(), -1, nullptr, 0);
-    who.resize(static_cast<size_t>(std::max(n, 1)));
-    MultiByteToWideChar(CP_UTF8, 0, pilot.c_str(), -1, who.data(), n);
-    who.resize(wcslen(who.c_str()));
-  }
+  HFONT big = CreateFontW(44, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+  HFONT small = CreateFontW(26, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+  auto wide = [](const std::string &text) {
+    const int count = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    std::wstring result(static_cast<size_t>(std::max(count, 1)), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, result.data(), count);
+    result.resize(wcslen(result.c_str()));
+    return result;
+  };
+  const std::wstring who = wide(pilot), missing = wide(no_video);
   const std::wstring title = (product.empty() ? L"Play League" : product) + L" Pilot " + std::to_wstring(slot);
   SelectObject(dc, big);
   SetTextColor(dc, RGB(161, 161, 170));
@@ -250,7 +264,7 @@ void draw_card(int slot, const std::wstring &product, const std::string &pilot, 
   DrawTextW(dc, title.c_str(), -1, &t1, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
   SelectObject(dc, small);
   SetTextColor(dc, RGB(113, 113, 122));
-  const std::wstring line = who.empty() ? L"no video" : who + L"  ·  no video";
+  const std::wstring line = who.empty() ? missing : who + L"  ·  " + missing;
   RECT t2{0, H / 2, W, H / 2 + 40};
   DrawTextW(dc, line.c_str(), -1, &t2, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
   GdiFlush();
@@ -866,7 +880,8 @@ void Pin::stream() {
     if (src.picture(frame, pilot)) {
       img = frame.data();
     } else {
-      if (card_for != pilot) draw_card(_f->slot(), product, pilot, card), card_for = pilot;
+      const std::string card_key = pilot + '\0' + src.no_video();
+      if (card_for != card_key) draw_card(_f->slot(), product, pilot, src.no_video(), card), card_for = card_key;
       img = card.data();
     }
     if (yuy2 && size >= W * H * 2) {

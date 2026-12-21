@@ -7,7 +7,9 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$ROOT/third_party/kepyur/third_party/libusb
 OUT=/opt/arx-libusb
-git -C "$ROOT/third_party/kepyur" submodule update --init third_party/libusb
+if [ ! -f "$SRC/libusb/os/windows_winusb.c" ]; then
+  git -C "$ROOT/third_party/kepyur" submodule update --init third_party/libusb
+fi
 if ! grep -q "LIBUSB_WINUSB_RAW_IO" "$SRC/libusb/os/windows_winusb.c"; then
   git -C "$SRC" apply "$ROOT/patches/libusb-0001-winusb-raw-io.patch"
 fi
@@ -15,7 +17,7 @@ W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 cp -r "$SRC" "$W/libusb"
 cd "$W/libusb"
-./bootstrap.sh >/dev/null 2>&1
+bash ./bootstrap.sh >/dev/null 2>&1
 ./configure --prefix="$OUT" --disable-static --enable-shared >/dev/null
 make -j"$(nproc)" >/dev/null
 make install >/dev/null

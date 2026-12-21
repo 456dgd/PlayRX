@@ -8,6 +8,7 @@
 #include <filesystem>
 
 #include "vcam_shared.h"
+#include "../platform/i18n.h"
 
 namespace arx {
 
@@ -30,6 +31,8 @@ void VCamWriter::start(const std::string &product) {
     h->magic = vcam::kMagic;
     h->version = vcam::kVersion;
     h->active = 0;
+    h->text_seq = 0;
+    std::memset(h->no_video, 0, sizeof h->no_video);
     _map[n] = m;
     _view[n] = v;
   }
@@ -89,6 +92,16 @@ void VCamWriter::frame(int slot, const uint8_t *bgrx, int w, int h) {
 void VCamWriter::set_slot(int slot, bool active, const std::string &pilot) {
   if (slot < 1 || slot > vcam::kSlots || !_view[slot]) return;
   auto *hd = static_cast<vcam::Header *>(_view[slot]);
+  const std::string no_video = i18n::tr("no video");
+  size_t text_bytes = std::min(no_video.size(), sizeof hd->no_video - 1);
+  while (text_bytes < no_video.size() && text_bytes > 0 &&
+         (static_cast<unsigned char>(no_video[text_bytes]) & 0xC0) == 0x80) --text_bytes;
+  if (std::string(hd->no_video) != no_video.substr(0, text_bytes)) {
+    InterlockedIncrement(&hd->text_seq);
+    std::memset(hd->no_video, 0, sizeof hd->no_video);
+    std::memcpy(hd->no_video, no_video.data(), text_bytes);
+    InterlockedIncrement(&hd->text_seq);
+  }
   std::memset(hd->name, 0, sizeof hd->name);
   std::memcpy(hd->name, pilot.data(), std::min(pilot.size(), sizeof hd->name - 1));
   hd->active = active ? 1 : 0;

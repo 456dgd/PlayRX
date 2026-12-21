@@ -18,6 +18,7 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" ARX_VERSION)
 string(STRIP "${ARX_VERSION}" ARX_VERSION)
 
 if(WIN32)
+  enable_language(RC)
   # Keep <windows.h> (pulled in by libusb.h) from defining min/max and other noise.
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
   # The patched libusb (scripts/build-libusb.sh: WinUSB RAW_IO on request) ahead of MSYS2's, so devourer's
@@ -65,6 +66,13 @@ endif()
 # kepyur's native code (with patches/ applied): the video decoder + scanner DSP (kepyur_dsp) and wifi-sdr +
 # devourer + libusb (wsdrcore)
 add_subdirectory(third_party/kepyur/native kepyur)
+if(NOT TARGET hdz_dsp)
+  message(FATAL_ERROR "HDZero decoder missing. Run bash scripts/prepare-dependencies.sh to restore it from the local patches.")
+endif()
+file(STRINGS "third_party/kepyur/native/dsp/hdz/frontend.h" HDZ_GAP REGEX "void sync_gap")
+if(NOT HDZ_GAP)
+  message(FATAL_ERROR "The local HDZero decoder needs patch 0012. Run bash scripts/prepare-dependencies.sh.")
+endif()
 if(WIN32)
   foreach(t kepyur_radio kp_sim)
     if(TARGET ${t})
@@ -88,7 +96,7 @@ endif()
 
 #   PlayRX      the app: real adapters
 #   PlayRX_sim  the same with virtual adapters and transmitters (src/sim), for trying it without hardware
-set(SIM_SOURCES src/sim/sim_receiver.cpp src/sim/sim_adapters.cpp)
+set(SIM_SOURCES src/sim/sim_receiver.cpp src/sim/sim_adapters.cpp src/sim/hdz_signal.cpp)
 
 # ---------------------------------------------------------------------------------------------------- Windows
 if(WIN32)
@@ -103,6 +111,13 @@ if(WIN32)
 
   add_executable(PlayRX WIN32 ${APP_COMMON} src/radio/adapters.cpp)
   add_executable(PlayRX_sim WIN32 ${APP_COMMON} ${SIM_SOURCES})
+  set(PLAYRX_ICON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/web/icon.ico")
+  configure_file(scripts/HDZero-Demo.cmd HDZero-Demo.cmd COPYONLY)
+  configure_file(src/app/windows.rc.in "${CMAKE_CURRENT_BINARY_DIR}/windows.rc" @ONLY)
+  foreach(t PlayRX PlayRX_sim)
+    target_sources(${t} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/windows.rc")
+  endforeach()
+  set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/windows.rc" PROPERTIES OBJECT_DEPENDS "${PLAYRX_ICON_FILE}")
   target_compile_definitions(PlayRX_sim PRIVATE ANALOGRX_SIM)
   set_source_files_properties(src/app/main.cpp PROPERTIES COMPILE_DEFINITIONS ARX_VERSION="${ARX_VERSION}")
 
@@ -143,7 +158,7 @@ elseif(APPLE)
 
   # target | app name | bundle id suffix | sources | definitions
   set(_mac_apps "PlayRX|Play RX|playrx|src/radio/adapters.cpp|ARX_EDITION_RX"
-                "PlayRX_sim|Play RX Sim|playrx.sim|src/sim/sim_receiver.cpp,src/sim/sim_adapters.cpp|ARX_EDITION_RX,ANALOGRX_SIM")
+                "PlayRX_sim|Play RX Sim|playrx.sim|src/sim/sim_receiver.cpp,src/sim/sim_adapters.cpp,src/sim/hdz_signal.cpp|ARX_EDITION_RX,ANALOGRX_SIM")
   foreach(_app ${_mac_apps})
     string(REPLACE "|" ";" _f "${_app}")
     list(GET _f 0 t)
@@ -210,5 +225,33 @@ else()
       target_link_libraries(${t} PRIVATE PkgConfig::WEBKIT)
     endif()
     target_compile_options(${t} PRIVATE -O3 -Wall -Wno-format)  # -O3 like kepyur_dsp: the radio work is CPU-bound on a Pi
+  endforeach()
+endif()
+
+foreach(t PlayRX PlayRX_sim)
+  target_sources(${t} PRIVATE src/elrs/elrs.cpp src/app/elrs_service.cpp)
+  target_include_directories(${t} PRIVATE src/elrs)
+endforeach()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(check_hdz tools/check_hdz.cpp src/sim/hdz_signal.cpp)
+  target_include_directories(check_hdz PRIVATE src/sim)
+  target_link_libraries(check_hdz PRIVATE hdz_dsp)
+  add_executable(test_crsf tools/test_crsf.cpp src/elrs/elrs.cpp)
+  target_include_directories(test_crsf PRIVATE src/elrs)
+  add_executable(test_frame_limit tools/test_frame_limit.cpp)
+  target_include_directories(test_frame_limit PRIVATE src/app)
+  if(WIN32)
+    target_link_libraries(test_crsf PRIVATE advapi32)
+  elseif(NOT APPLE)
+    target_link_libraries(test_crsf PRIVATE Threads::Threads)
+  endif()
+  foreach(t check_hdz test_crsf test_frame_limit)
+    target_compile_options(${t} PRIVATE -O2 -Wall -UNDEBUG)
+    if(WIN32)
+      target_link_options(${t} PRIVATE -static)
+    endif()
+    add_test(NAME ${t} COMMAND ${t})
   endforeach()
 endif()

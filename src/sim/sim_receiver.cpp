@@ -25,6 +25,7 @@
 #include "adapters.h"
 #include "receiver.h"
 #include "sim.h"
+#include "hdz_signal.h"
 #include "stream88xx.h"
 
 namespace arx::sim {
@@ -60,15 +61,26 @@ double json_number(const std::string &txt, const char *key, double def) {
 
 constexpr int kSimBus = 100;  // virtual adapters live on "bus 100", ports 1..N
 
-void configure(int adapters, const std::vector<std::string> &recordings) {
+void configure(int adapters, const std::vector<std::string> &recordings, bool hdz_demo) {
   std::vector<std::shared_ptr<const Recording>> recs;
+  if (hdz_demo) {
+    auto r = std::make_shared<Recording>();
+    r->centre = 5658e6;
+    r->iq = hdz_signal(true);
+    recs.push_back(std::move(r));
+  }
   for (const auto &path : recordings) {
     auto r = std::make_shared<Recording>();
     r->path = path;
     FILE *fp = std::fopen(path.c_str(), "rb");
     if (!fp) throw std::runtime_error("cannot open " + path);
     std::fseek(fp, 0, SEEK_END);
-    const long bytes = std::min<long>(std::ftell(fp), 40000000L * 4 * 2);  // up to 2 s
+    const long length = std::ftell(fp);
+    if (length <= 0 || length % 4) {
+      std::fclose(fp);
+      throw std::runtime_error("IQ 文件为空、读取失败或缺少完整的 I/Q 数据对：" + path);
+    }
+    const long bytes = std::min<long>(length, 40000000L * 4 * 2);  // up to 2 s
     std::fseek(fp, 0, SEEK_SET);
     r->iq.resize(bytes / 2);
     const size_t got = std::fread(r->iq.data(), 2, r->iq.size(), fp);

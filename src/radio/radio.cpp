@@ -260,7 +260,13 @@ void Radio::time_channels(const std::vector<double> &hz) {
 }
 
 void Radio::watch(double hz, Kind kind) {
+  std::lock_guard<std::mutex> delivery(_delivery);
   std::lock_guard<std::mutex> l(_m);
+  // Until the new stream starts, don't advertise a picture or signal from a previous pilot.
+  _vstats = {};
+  _fps = 0;
+  _hlast_frame_ms = -1;
+  _hstat = {};
   _watch_hz = hz;
   _watch_kind = kind;
   _mode = Mode::Watch;
@@ -329,7 +335,7 @@ void Radio::dsp_loop() {
       std::unique_lock<std::mutex> l(_qm);
       _qcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_q.empty() || _stop; });
       if (_q.empty()) {
-        if (_rx && !_rx->status().running) {
+        if (_rx && !_rx->status().running && !_stop) {
           KP_LOGE("radio: receiver stopped: %s", _rx->status().error.c_str());
           break;
         }
@@ -351,6 +357,10 @@ void Radio::dsp_loop() {
     if (fresh) {
       // a mode change: set the radio up for it (a new watch builds a new decoder)
       _fe.reset();
+      {
+        std::lock_guard<std::mutex> l(_dqm);
+        _dq.clear();
+      }
       _fe_gen = ~0u;
       reset_hdz();
       _live_kind = Kind::Analog;
@@ -466,13 +476,20 @@ void Radio::handle_watch(Bank &b) {
   // ignore banks from before the retune
   if (std::fabs(b.centre_hz + b.shift_hz - req) > 1e3) return;
   if (!_fe || b.fs != _fe_fs || b.shift_hz != _fe_shift) {
+    // The analog decoder's picture/line threads may still be finishing work after a switch to HDZero.
+    const uint64_t watch = _epoch_seen;
     DecoderOpts o;  // AnalogRX low latency: every line to _lines
-    if (_lines) o.lines = [this](const Line &l) {  // stamped with when its samples came in from USB
+    if (_lines) o.lines = [this, watch](const Line &l) {  // stamped with when its samples came in from USB
+      std::lock_guard<std::mutex> delivery(_delivery);
+      if (watch != _mode_epoch || _stop) return;
       Line c = l;
       c.t_s = _dec_t;
       _lines(c);
     };
-    _fe = std::make_shared<FrontEnd>(b.fs, b.shift_hz, _frames, o);
+    _fe = std::make_shared<FrontEnd>(b.fs, b.shift_hz, [this, watch](const Frame &f) {
+      std::lock_guard<std::mutex> delivery(_delivery);
+      if (watch == _mode_epoch && !_stop && _frames) _frames(f);
+    }, o);
     _fe_fs = b.fs;
     _fe_shift = b.shift_hz;
   } else if (b.gen != _fe_gen) {
@@ -526,7 +543,7 @@ void Radio::handle_watch(Bank &b) {
       _dq.pop_front();
       _ddropped++;
     }
-    _dq.push_back(DBlock{_fe, std::move(d), std::move(bad), b.t_s});
+    _dq.push_back(DBlock{_fe, std::move(d), std::move(bad), b.t_s, _epoch_seen});
   }
   _dqcv.notify_one();
 }
@@ -567,14 +584,19 @@ void Radio::measure(const Bank &b) {
   }
   // spectrum: a Hann-windowed 1024-point FFT of the start of every 4th bank, averaged, published every ~100 ms
   constexpr int kN = 1024;
-  if ((_psd_banks++ & 3) == 0 && _iq.size() >= static_cast<size_t>(kN)) {
+  if ((_psd_banks++ & 3) == 0 && ns >= static_cast<size_t>(kN)) {
     if (_sp_win.empty()) {
       _sp_win.resize(kN);
       _sp_acc.assign(kN, 0.0);
       for (int i = 0; i < kN; i++) _sp_win[i] = static_cast<float>(0.5 - 0.5 * std::cos(2 * M_PI * i / kN));
     }
     _sp_tmp.resize(kN);
-    for (int i = 0; i < kN; i++) _sp_tmp[i] = _iq[i] * _sp_win[i];
+    if (_live_kind == Kind::Hdz) {
+      // Only the spectrum uses float IQ in HDZero mode. Convert the 1024 samples it actually reads.
+      for (int i = 0; i < kN; i++) _sp_tmp[i] = cf(_hiq[2 * i], _hiq[2 * i + 1]) * (_sp_win[i] / 16);
+    } else {
+      for (int i = 0; i < kN; i++) _sp_tmp[i] = _iq[i] * _sp_win[i];
+    }
     fft_inplace(_sp_tmp.data(), kN);
     for (int i = 0; i < kN; i++) _sp_acc[i] += std::norm(_sp_tmp[i]);
     _sp_frames++;
@@ -741,6 +763,7 @@ void Radio::decode_loop() {
       blk = std::move(_dq.front());
       _dq.pop_front();
     }
+    if (blk.watch != _mode_epoch) continue;
     lowlat_thread();
     const auto ta = std::chrono::steady_clock::now();
     if (blk.fe != cur) {
@@ -761,6 +784,7 @@ void Radio::decode_loop() {
     if (t - _fps_t0_ms >= 1000) {
       const auto s = cur->stats();
       std::lock_guard<std::mutex> l(_m);
+      if (blk.watch != _mode_epoch) continue;
       _vstats = s;
       _fps = static_cast<float>((s.frames - _frames_at_last) * 1000.0 / (t - _fps_t0_ms));
       _frames_at_last = s.frames;
@@ -914,7 +938,7 @@ std::string Radio::status_json() {
     << ",\"acquisitions\":" << _vstats.acquisitions << ",\"losses\":" << _vstats.losses
     << ",\"rephases\":" << _vstats.rephases << ",\"clicks_repaired\":" << _vstats.clicks_repaired
     << ",\"lines_kept\":" << _vstats.lines_kept << ",\"colour\":" << (_vstats.colour ? "true" : "false") << ",\"wide\":" << _vstats.wide << "}";
-  {
+  if (_mode != Mode::Watch || _watch_kind != Kind::Hdz) {
     const auto &d = _comb_status.s;
     o << ",\"antennas\":{\"combine\":" << (_comb_status.on ? "true" : "false") << ",\"snr_a\":" << d.snr_a_db
       << ",\"snr_b\":" << d.snr_b_db << ",\"snr_c\":" << d.snr_c_db << ",\"b_share\":" << d.b_share

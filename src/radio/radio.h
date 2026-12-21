@@ -144,13 +144,15 @@ private:
 
   FrameSink _frames;
   LineSink _lines;
+  std::mutex _delivery;  // watch() waits for a sink already copying the old picture
   std::atomic<bool> _lowlat{false};
   double _dec_t = 0;  // decode thread: arrival of the block being decoded (stamped on its lines)
   void lowlat_thread();  // the calling thread into / out of the Pro Audio class as _lowlat changes
   std::unique_ptr<wsdr::Receiver> _rx;
   mutable std::mutex _m;  // mode, pilots, status fields below
   Mode _mode = Mode::Idle;
-  uint64_t _mode_epoch = 0;  // bumped on every mode change; the DSP thread restarts its state
+  // Also read by frame/line callbacks: ignore work still in flight after a retune or a system change.
+  std::atomic<uint64_t> _mode_epoch{0};
   double _watch_hz = 0, _req_hz = 0;
   int _req_rate = 1;
   int _watch_rate = 1;
@@ -177,6 +179,7 @@ private:
     std::vector<float> d;
     std::vector<uint8_t> bad;  // sparkle repair marks (empty when it is off)
     double t_s = 0;            // when its bank arrived from USB (steady clock, s)
+    uint64_t watch = 0;
   };
   std::thread _decoder;
   std::mutex _dqm;
@@ -257,15 +260,16 @@ private:
   bool _hdz_started = false;  // DSP thread / close()
   std::unique_ptr<hdz::Resampler> _hrs;
   double _hrs_shift = 0;
-  uint64_t _hwatch = 0;  // bumped by every new HDZero watch (a new front end)
+  uint64_t _hnext_seq = 0;
   std::vector<int16_t> _hiq;
   struct HBlock {
     std::vector<std::complex<float>> y;  // 27 MS/s, the carrier at 0 Hz
     uint64_t watch;
     double shift;
     double t_s;  // when its bank arrived
+    bool gap;
   };
-  static constexpr size_t kHdzFeQueue = 256;  // ~50 ms of banks
+  static constexpr size_t kHdzFeQueue = 128;  // ~26 ms of banks, half in low latency mode
   std::thread _hfront;
   std::mutex _hfqm;
   std::condition_variable _hfqcv;
@@ -276,16 +280,18 @@ private:
     std::vector<hdz::EqIn> syms;
     bool gap;  // batches before this one were dropped: the frame in progress is lost
     double t_s;
+    uint64_t watch;
   };
-  static constexpr size_t kHdzEqQueue = 256;  // ~50 ms, about 5 symbols each
+  static constexpr size_t kHdzEqQueue = 128;  // ~26 ms, about 5 symbols each
   std::thread _heqz;
   std::mutex _heqm;
   std::condition_variable _heqcv;
   std::deque<HBatch> _heq;
   std::vector<std::vector<hdz::EqIn>> _hepool;
   std::atomic<bool> _hquit{false};
-  std::atomic<uint64_t> _hfdropped{0}, _hedropped{0}, _hframes{0};
+  std::atomic<uint64_t> _hinput_gaps{0}, _hfdropped{0}, _hedropped{0};
   // status (under _m)
+  uint64_t _hframes = 0, _hacquired = 0, _hlost = 0;
   hdz::Status _hstat{};
   float _hfps = 0;
   double _hfload = 0, _heload = 0;

@@ -6,7 +6,7 @@
 # The adapter's on-chip programs come prebuilt (fw/prebuilt-fw). To assemble them from wifi-sdr's source instead
 # (cmake -DARX_ASSEMBLE_FW=ON), also build mipsel binutils:  scripts/setup-msys2.sh --mipsel
 set -euo pipefail
-pacman -S --needed --noconfirm git make vim diffutils \
+pacman -S --needed --noconfirm git make vim diffutils autoconf automake libtool \
   mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
   mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-webview \
   mingw-w64-ucrt-x86_64-nsis

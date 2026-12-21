@@ -1,0 +1,4 @@
+# Use the same shell scripts and patch bytes with Git for Windows, MSYS2 and Unix.
+*.sh text eol=lf
+*.patch text eol=lf
+*.cmd text eol=crlf

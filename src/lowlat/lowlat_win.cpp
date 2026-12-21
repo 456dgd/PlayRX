@@ -7,6 +7,7 @@
 // display shows each present as it scans.
 #include "lowlat.h"
 #include "perf.h"
+#include "i18n.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -48,7 +49,28 @@ V vs(uint id : SV_VertexID) {
   o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
   return o;
 }
-float4 ps(V i) : SV_Target { return float4(pic.Sample(smp, i.uv).rgb, 1); }
+cbuffer Overlay : register(b0) {
+  float4 sticks;
+  float visible, aspect, simulated, padding;
+};
+float4 ps(V i) : SV_Target {
+  float3 rgb = pic.Sample(smp, i.uv).rgb;
+  if (visible > 0 && i.uv.y > .80) {
+    float2 pos = (i.uv - float2(.5, .895)) * float2(aspect, 1);
+    float2 dotPos = pos.x < 0 ? sticks.xy : sticks.zw;
+    pos.x = abs(pos.x) - .085;
+    if (i.uv.x < .5) pos.x = -pos.x;
+    float edge = max(abs(pos.x), abs(pos.y));
+    if (edge < .074) {
+      rgb = lerp(rgb, float3(.04,.05,.07), .68);
+      if (edge > .072 || min(abs(pos.x), abs(pos.y)) < .001) rgb = .75;
+      float d = length(pos - .060 * dotPos);
+      if (d < .011) rgb = float3(1,1,1);
+      if (d < .009) rgb = simulated > 0 ? float3(1,.62,.08) : float3(.14,.96,.80);
+    }
+  }
+  return float4(rgb, 1);
+}
 )";
 
 constexpr wchar_t kClass[] = L"PlayLowLatency";
@@ -106,7 +128,12 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
-LowLatWindow::~LowLatWindow() { show(0, ""); }
+LowLatWindow::LowLatWindow() : _event(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+
+LowLatWindow::~LowLatWindow() {
+  show(0, "");
+  if (_event) CloseHandle(_event);
+}
 
 void LowLatWindow::show(int n, const std::string &title) {
   if (n <= 0) {
@@ -116,10 +143,13 @@ void LowLatWindow::show(int n, const std::string &title) {
     if (_th.joinable()) _th.join();
     return;
   }
-  if (!_event) _event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   const int was = _slot.exchange(n);
   set_title(title);
-  if (was != n) clear();
+  if (was != n) {
+    clear();
+    std::lock_guard<std::mutex> lock(_m);
+    _sticks_slot = 0;  // wait for a fresh sample after reopening or switching slots
+  }
   if (_running) return;           // already open: it shows slot n from now on
   if (_th.joinable()) _th.join();     // the user closed it
   _quit = false;
@@ -127,25 +157,61 @@ void LowLatWindow::show(int n, const std::string &title) {
     std::lock_guard<std::mutex> l(_m);
     _err.clear();
     _st = Stats{};
+    _lines = 0;
     _title_dirty = true;
   }
   _running = true;
   _th = std::thread([this] { run(); });
 }
 
+void LowLatWindow::set_max_fps(int fps) {
+  fps = std::clamp(fps, 0, 240);
+  if (_max_fps.exchange(fps) != fps && _event) SetEvent(_event);
+}
+
 void LowLatWindow::set_title(const std::string &title) {
+  // The engine calls this on each status tick, so a language reload updates an
+  // open window too. Keep translation work off the line-by-line rendering path.
+  const std::string caption = title + arx::i18n::tr("  —  low latency  ·  F11 / double-click: full screen");
   std::lock_guard<std::mutex> l(_m);
-  if (_title != title) _title = title, _title_dirty = true;
+  if (_title != caption) _title = caption, _title_dirty = true;
+}
+
+void LowLatWindow::clear_locked() {
+  _clear_req = true;
+  _pend.clear();
+  std::fill(_queued.begin(), _queued.end(), -1);
+  _repeated = false;
+  _last_line = {};
+  _since_signal = 0;
+  for (auto &s : _stamp) std::fill(s.begin(), s.end(), 0);
 }
 
 void LowLatWindow::clear() {
   {
     std::lock_guard<std::mutex> l(_m);
-    _clear_req = true;
-    _pend.clear();
-    for (auto &s : _stamp) std::fill(s.begin(), s.end(), 0);
+    clear_locked();
   }
   if (_event) SetEvent(_event);
+}
+
+void LowLatWindow::sticks(int n, const std::array<int, 16> &channels, int mode, bool visible, bool demo) {
+  if (n != slot()) return;
+  const auto axis = [&](int i) {
+    const int d = channels[i] - 992;
+    return std::clamp(d / (d < 0 ? 820.f : 819.f), -1.f, 1.f);
+  };
+  std::lock_guard<std::mutex> lock(_m);
+  if (n != slot()) return;
+  // A visibility change (especially signal loss) must not wait a whole second at 1 fps.
+  // Position updates just replace the sample for the next scheduled presentation.
+  if (visible != (_sticks_slot == n && _sticks.visible > 0)) {
+    _redraw = true;
+    if (_event) SetEvent(_event);
+  }
+  _sticks_slot = n;
+  _sticks = {axis(3), -axis(mode == 1 ? 1 : 2), axis(0), -axis(mode == 1 ? 2 : 1),
+             float(visible), 0, float(demo), 0};
 }
 
 void LowLatWindow::line(int n, const kp::Line &ln) {
@@ -153,7 +219,9 @@ void LowLatWindow::line(int n, const kp::Line &ln) {
   bool signal = false;
   {
     std::lock_guard<std::mutex> l(_m);
+    if (n != slot()) return;  // a slot switch can finish while this line waits for the lock
     const int W = ln.width, A = ln.active, H = 2 * A;
+    _progressive = !ln.std && W == 960 && H == 720;
     if (W != _w || H != _h) {
       _w = W;
       _h = H;
@@ -162,7 +230,10 @@ void LowLatWindow::line(int n, const kp::Line &ln) {
         _stamp[f].assign(A, 0);
       }
       _pend.clear();
+      _queued.assign(H, -1);
+      _repeated = false;
       _resized = true;
+      signal = true;
     }
     if (ln.row < 0 || ln.row >= A) return;
     // a new pass of a field: the other field came in between, or the lines started again from the top
@@ -173,15 +244,24 @@ void LowLatWindow::line(int n, const kp::Line &ln) {
     const size_t rowb = static_cast<size_t>(W) * 4;
     std::memcpy(_fld[f].data() + k * rowb, ln.data, rowb);
     _stamp[f][k] = _pass[f];
-    _pend.push_back({f, k});
-    _lines++;
-    if (_pend_old == 0 && ln.t_s > 0) _pend_old = ln.t_s;
-    if (++_since_signal >= 8) {  // ~0.5 ms of picture: present it
+    // _fld always holds the newest pixels. Keep exactly one job per row even at 1 fps.
+    const Pend update{f, k, ++_lines, ln.t_s};
+    int &index = _queued[2 * k + f];
+    if (index < 0) {
+      index = static_cast<int>(_pend.size());
+      _pend.push_back(update);
+    } else {
+      _pend[index] = update;
+      _repeated = true;
+    }
+    if (_last_line == std::chrono::steady_clock::time_point{}) _redraw = signal = true;
+    _last_line = std::chrono::steady_clock::now();
+    if (++_since_signal >= 8) {
       _since_signal = 0;
-      signal = true;
+      if (!_max_fps.load(std::memory_order_relaxed)) signal = true;
     }
   }
-  if (signal) SetEvent(_event);
+  if (signal && _event) SetEvent(_event);
 }
 
 LowLatWindow::Stats LowLatWindow::stats() {
@@ -207,6 +287,8 @@ void LowLatWindow::run() {
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = kClass;
     registered = RegisterClassExW(&wc) != 0;
@@ -216,11 +298,13 @@ void LowLatWindow::run() {
   Win win;
   RECT r{0, 0, 960, 720};
   AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-  HWND hwnd = CreateWindowExW(0, kClass, L"Low latency", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+  HWND hwnd = CreateWindowExW(0, kClass, wide(arx::i18n::tr("Low latency")).c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                               r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
   if (!hwnd) {
     fail("could not create the window");
+    timeEndPeriod(1);
     _slot = 0;
+    _running = false;
     return;
   }
   SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&win));
@@ -232,6 +316,7 @@ void LowLatWindow::run() {
   ID3D11RenderTargetView *rtv = nullptr;
   ID3D11VertexShader *vs = nullptr;
   ID3D11PixelShader *ps = nullptr;
+  ID3D11Buffer *overlay = nullptr;
   ID3D11SamplerState *smp = nullptr;
   ID3D11Texture2D *tex = nullptr;
   ID3D11ShaderResourceView *srv = nullptr;
@@ -301,6 +386,10 @@ void LowLatWindow::run() {
     release(bv);
     release(bp);
     if (!vs || !ps) return fail("could not compile the shaders"), false;
+    D3D11_BUFFER_DESC constants{};
+    constants.ByteWidth = sizeof(Sticks);
+    constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(dev->CreateBuffer(&constants, nullptr, &overlay))) KP_LOGW("low latency: OSD unavailable");
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -346,19 +435,23 @@ void LowLatWindow::run() {
   }
   using clk = std::chrono::steady_clock;
   auto t0 = clk::now();
-  uint64_t presents = 0, lines0 = 0, seen_lines = 0;
+  uint64_t presents = 0, lines0 = 0;
   double pend_old = 0, age_sum = 0, age_max = 0;
   uint64_t age_n = 0;
-  auto last_line = clk::now();
+  constexpr auto signal_timeout = std::chrono::milliseconds(500);
+  auto deadline = t0, last_present = t0;
+  int fps = 0;
   struct Job {
     int f, k;
     bool has[3];  // the line above / itself / below (same field, same pass)
   };
   std::vector<Job> jobs;
   std::vector<uint8_t> work, frame;  // the lines copied out; the picture (window thread only)
-  bool first = true, blanked = false;
+  bool first = true;
+  Sticks uploaded{};
+  bool initialized = false;
   while (ok && !_quit && !win.closed) {
-    // window messages, then wait for lines (or a message, or 100 ms)
+    // Always pump messages during a capped wait, including at 1 fps.
     MSG msg;
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
       TranslateMessage(&msg);
@@ -367,6 +460,9 @@ void LowLatWindow::run() {
     if (win.toggle_fs) win.toggle_fs = false, set_fullscreen(!fullscreen);
     if (win.leave_fs) win.leave_fs = false, set_fullscreen(false);
     if (win.closed || _quit) break;
+    const int limit = _max_fps.load();
+    bool immediate = first || win.resized || limit != fps;
+    fps = limit;
     if (win.resized) {
       win.resized = false;
       release(rtv);
@@ -375,35 +471,51 @@ void LowLatWindow::run() {
       GetClientRect(hwnd, &cr);
       sc->ResizeBuffers(0, std::max<LONG>(cr.right, 1), std::max<LONG>(cr.bottom, 1), DXGI_FORMAT_UNKNOWN, sc_flags);
       make_rtv();
-    } else if (!first) {
+    } else if (!immediate) {
       HANDLE hs[1] = {static_cast<HANDLE>(_event)};
-      MsgWaitForMultipleObjects(1, hs, FALSE, 100, QS_ALLINPUT);
+      DWORD timeout = 100;
+      if (fps) {
+        auto wake = deadline;
+        const auto now = clk::now();
+        {
+          std::lock_guard<std::mutex> l(_m);
+          immediate = _clear_req || _redraw || _resized;
+          if (_last_line != clk::time_point{}) {
+            // A stopped stream can leave queued rows older than the signal timeout.
+            wake = std::min(wake, _last_line + signal_timeout);
+          } else if (!_sticks.visible || _sticks_slot != slot()) {
+            wake = std::max(wake, last_present + std::chrono::milliseconds(100));
+          }
+        }
+        timeout = immediate || wake <= now ? 0 : static_cast<DWORD>(
+            std::chrono::ceil<std::chrono::milliseconds>(wake - now).count());
+      }
+      if (timeout) {
+        MsgWaitForMultipleObjects(_event ? 1 : 0, hs, FALSE, timeout, QS_ALLINPUT);
+        if (fps || _max_fps.load() != fps) continue;  // recheck the deadline and any control change
+      }
     }
     // the swap chain is ready for another frame (returns at once unless the display is behind)
     if (waitable) WaitForSingleObjectEx(waitable, 50, TRUE);
+    if (_quit) break;
     first = false;
 
     // the rows that changed since the last frame, into the texture
     int dlo = 1 << 30, dhi = 0;
-    bool smooth = true;
+    bool smooth = true, progressive = false;
+    Sticks sticks{};
     {
       std::lock_guard<std::mutex> l(_m);
+      if (_sticks_slot == slot()) sticks = _sticks;
+      progressive = _progressive;
+      if (_last_line != clk::time_point{} && clk::now() - _last_line >= signal_timeout) clear_locked();
+      immediate = immediate || _clear_req || _redraw || _resized;
+      _redraw = false;
       if (_clear_req) {
         _clear_req = false;
         std::fill(frame.begin(), frame.end(), 0);
         dlo = 0;
         dhi = th;
-      }
-      // no lines for half a second (no signal, a retune, a spare): black, not a frozen picture
-      if (_lines != seen_lines) {
-        seen_lines = _lines;
-        last_line = clk::now();
-        blanked = false;
-      } else if (!blanked && clk::now() - last_line > std::chrono::milliseconds(500)) {
-        std::fill(frame.begin(), frame.end(), 0);
-        dlo = 0;
-        dhi = th;
-        blanked = true;
       }
       if (_resized || _w != tw || _h != th) {
         _resized = false;
@@ -431,12 +543,18 @@ void LowLatWindow::run() {
       const int A = th / 2;
       const size_t rowb = static_cast<size_t>(tw) * 4;
       jobs.clear();
+      pend_old = 0;
       if (A > 0) {
+        // With analog fields adjacent lines can overwrite one another. Apply them in last-arrival order.
+        if (_repeated && !progressive)
+          std::sort(_pend.begin(), _pend.end(), [](const Pend &a, const Pend &b) { return a.order < b.order; });
         if (work.size() < _pend.size() * 3 * rowb) work.resize(_pend.size() * 3 * rowb);
         for (const auto &p : _pend) {
+          _queued[2 * p.k + p.f] = -1;
+          if (p.time > 0 && (!pend_old || p.time < pend_old)) pend_old = p.time;
           Job j{p.f, p.k, {false, true, false}};
           uint8_t *dst = work.data() + jobs.size() * 3 * rowb;
-          for (int d = -1; d <= 1; d++) {
+          for (int d = progressive ? 0 : -1; d <= (progressive ? 0 : 1); d++) {
             const int kk = p.k + d;
             const bool ok = kk >= 0 && kk < A && (d == 0 || _stamp[p.f][kk] == _pass[p.f]);
             j.has[d + 1] = ok;
@@ -446,12 +564,11 @@ void LowLatWindow::run() {
         }
       }
       _pend.clear();
+      _repeated = false;
       smooth = kp::smooth_lines_on();
-      pend_old = _pend_old;
-      _pend_old = 0;
       if (_title_dirty) {
         _title_dirty = false;
-        SetWindowTextW(hwnd, wide(_title + "  —  low latency  ·  F11 / double-click: full screen").c_str());
+        SetWindowTextW(hwnd, wide(_title).c_str());
       }
     }
 
@@ -477,6 +594,9 @@ void LowLatWindow::run() {
         const bool upper = j.f == 1;
         const int y = upper ? 2 * j.k : 2 * j.k + 1;
         put(y, cur);
+        // The HDZero decoder delivers both parities in sequence. Interpolating
+        // one field would overwrite the adjacent line that just arrived.
+        if (progressive) continue;
         if (!smooth) {
           put(y ^ 1, cur);
           continue;
@@ -517,6 +637,15 @@ void LowLatWindow::run() {
         ctx->PSSetShader(ps, nullptr, 0);
         ctx->PSSetShaderResources(0, 1, &srv);
         ctx->PSSetSamplers(0, 1, &smp);
+        if (overlay) {
+          sticks.aspect = pw / ph;
+          if (!initialized || std::memcmp(&sticks, &uploaded, sizeof sticks) != 0) {
+            ctx->UpdateSubresource(overlay, 0, nullptr, &sticks, 0, 0);
+            uploaded = sticks;
+            initialized = true;
+          }
+          ctx->PSSetConstantBuffers(0, 1, &overlay);
+        }
         ctx->Draw(3, 0);
       }
       const HRESULT hr = sc->Present(0, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
@@ -535,6 +664,14 @@ void LowLatWindow::run() {
 
     // once a second: the numbers for the UI
     const auto now = clk::now();
+    last_present = now;
+    if (fps) {
+      // Preserve fractional intervals across timer wakeups. Discard a missed deadline instead of
+      // trying to catch up with a burst of late presents after a stall.
+      const auto interval = std::chrono::duration_cast<clk::duration>(std::chrono::seconds(1)) / fps;
+      deadline = (immediate ? now : deadline) + interval;
+      if (deadline <= now) deadline = now + interval;
+    }
     const double dt = std::chrono::duration<double>(now - t0).count();
     if (dt >= 1.0) {
       std::lock_guard<std::mutex> l(_m);
@@ -556,6 +693,7 @@ void LowLatWindow::run() {
   release(srv);
   release(tex);
   release(smp);
+  release(overlay);
   release(ps);
   release(vs);
   release(rtv);
@@ -566,7 +704,7 @@ void LowLatWindow::run() {
   _hwnd = nullptr;
   DestroyWindow(hwnd);
   timeEndPeriod(1);
-  if (win.closed || !ok) _slot = 0;  // the user closed it: the UI's button goes back to off
+  _slot = 0;  // also stop accepting rows and release solo mode after a device loss
   _running = false;
   KP_LOGI("low latency window: closed");
 }

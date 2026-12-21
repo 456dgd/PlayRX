@@ -75,6 +75,8 @@ bool g_headless = true;
 #include "lowlat.h"
 #endif
 #include "feed_server.h"
+#include "frame_limit.h"
+#include "elrs_service.h"
 #include "perf.h"
 #include "log.h"
 #include "radio.h"
@@ -83,6 +85,7 @@ bool g_headless = true;
 #include "net_feed.h"
 #include "timing.h"
 #include "usb_info.h"  // USB check: host controller, power source and plan
+#include "i18n.h"
 #ifdef ANALOGRX_SIM
 #include "sim.h"
 #endif
@@ -225,6 +228,7 @@ int64_t now_ms() {
 
 // ---------------------------------------------------------------- settings (engine thread)
 struct Settings {
+  std::string language = "zh-CN";  // editable web/locales catalog, shared by native and web UI
   std::string bands = "R";  // channel bands offered in the UI (A B E F R L); Raceband only by default
   bool lan = false;         // serve the UI and feeds to other devices on the network (applies at next start)
   bool guided = true;       // guided race start: video check, gate check, review, staging
@@ -264,6 +268,7 @@ struct Settings {
   bool offset_tune = true;  // tune each receiver ~4 MHz beside its pilot (off the chip's DC point: no edge stripes)
   bool acomb = true;        // adaptive comb: clean OSD text (no halo, no rainbow edges); NTSC with the comb filter on
   bool smooth_lines = true; // each field's lines in place, the lines between interpolated (no stair-steps, no bobbing)
+  int max_fps = 0;          // new pictures per second per slot (0: no limit)
   bool two_core = false;    // each feed decoded on two cores (kp::set_two_core_decode): slower PCs whose one core can't keep up
   bool hd = false;          // HD picture on every feed (Live view's HD button): steady picture, channel filter
   bool sharp_osd = true;    // Sharp OSD (Settings -> Picture): clean colour at sharp edges + still weave (full vertical detail where still)
@@ -346,6 +351,7 @@ std::wstring exe_dir() {
 // ---------------------------------------------------------------- log
 struct LogRing {
   std::mutex m;
+  std::atomic<bool> debug{false};
   std::deque<std::string> lines;
   uint64_t seq = 0;  // lines ever logged; lines.back() is number seq
 } g_log;
@@ -357,11 +363,16 @@ FILE *g_log_file = nullptr;
 
 void log_sink(kp::LogLevel l, const char *line) {
   static const char *tag[] = {"D", "I", "W", "E"};
+  SYSTEMTIME t{};
+  GetLocalTime(&t);
+  char prefix[48];
+  std::snprintf(prefix, sizeof prefix, "%s %02d:%02d:%02d.%03d ", tag[static_cast<int>(l)],
+                t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
   std::lock_guard<std::mutex> g(g_log.m);
-  g_log.lines.push_back(std::string(tag[static_cast<int>(l)]) + " " + line);
+  g_log.lines.emplace_back(std::string(prefix) + line);
 #ifdef __linux__
   std::fprintf(stderr, "%s %s\n", tag[static_cast<int>(l)], line);  // the service's journal
-  if (g_log_file) std::fprintf(g_log_file, "%s %s\n", tag[static_cast<int>(l)], line), std::fflush(g_log_file);
+  if (g_log_file) std::fprintf(g_log_file, "%s\n", g_log.lines.back().c_str()), std::fflush(g_log_file);
 #endif
   while (g_log.lines.size() > 500) g_log.lines.pop_front();
   g_log.seq++;
@@ -386,6 +397,8 @@ const bool g_signals_blocked = [] {
 }();
 #endif
 arx::FeedServer g_feeds;
+arx::FrameLimit g_frame_limit[kMaxSlots + 1];
+arx::ElrsService g_elrs;
 arx::LiveOut g_live;  // FPV Trackside / RTMP: every pilot's video as a stream
 #ifdef _WIN32
 arx::VCamWriter g_vcam;  // virtual cameras: every pilot as its own video device ("Play League Pilot 1" ...)
@@ -472,6 +485,7 @@ struct App {
   std::atomic<bool> usb_busy{false};
 
   bool sim = false;
+  bool hdz_demo = false;
   int sim_adapters = 4;
   std::vector<std::string> sim_files;
   bool sim_two = false;  // --sim-two-antennas: path B a second video antenna (fading), not a gate antenna
@@ -481,6 +495,29 @@ struct App {
   std::string feed_error;
   std::filesystem::path web_dir;
 } g_app;
+
+std::mutex g_window_title_m;
+std::function<void(const std::string &)> g_window_title;
+std::string main_window_title() {
+  return std::string(kProduct) + " " + kVersion + (g_app.sim ? arx::i18n::tr(" (simulated adapters)") : "");
+}
+// The engine may run on a different thread (macOS/Linux). The binding dispatches
+// title updates to the window thread and is cleared before that window is destroyed.
+class WindowTitleBinding {
+public:
+  explicit WindowTitleBinding(std::function<void(const std::string &)> fn) {
+    std::lock_guard<std::mutex> lock(g_window_title_m);
+    g_window_title = std::move(fn);
+  }
+  ~WindowTitleBinding() {
+    std::lock_guard<std::mutex> lock(g_window_title_m);
+    g_window_title = {};
+  }
+};
+void refresh_window_title() {
+  std::lock_guard<std::mutex> lock(g_window_title_m);
+  if (g_window_title) g_window_title(main_window_title());
+}
 
 // ---------------------------------------------------------------- parked slots
 // A slot nobody flies in right now (a smaller heat, a removed pilot) is parked, not closed: its radio keeps
@@ -556,8 +593,16 @@ std::string adapter_label(const std::string &id) {
   return it != g_adapter_names.end() && !it->second.empty() ? it->second : id;
 }
 void tune_slot(int n);  // (re)tune slot n's radio: video, or timing only (below)
-bool set_slot_kind(int n, kp::Kind k);  // Analog / HDZero (below)
-double hdz_channel_mhz(double mhz);
+// R7 and F8 share 5880 MHz. Always label HDZero by its Raceband channel, even
+// when Raceband is disabled in the user's analog channel list.
+int raceband_index(double mhz) {
+  if (!std::isfinite(mhz)) return 0;
+  return static_cast<int>(std::clamp(std::ceil((mhz - 5658) / 37 - 0.5), 0.0, 7.0));
+}
+double hdz_channel_mhz(double mhz) { return 5658 + 37 * raceband_index(mhz); }
+std::string slot_channel(const Slot &s, const std::string &prefer) {
+  return s.kind == kp::Kind::Hdz ? "R" + std::to_string(1 + raceband_index(s.mhz)) : channel_name(s.mhz, prefer);
+}
 
 // ---------------------------------------------------------------- persistence
 // The apps keep their files in the user's profile, %APPDATA%\Play League (or Play RX), because an installed
@@ -597,6 +642,7 @@ std::filesystem::path settings_path() {
 // A whole file written safely: into a temporary file next to it, flushed to the disk, then swapped in. A power cut
 // mid-write (the Pi is switched off by pulling the plug) leaves the old file, never an empty one.
 bool write_file_safe(const std::filesystem::path &to, const std::string &text) {
+  if (g_app.hdz_demo) return true;  // the self-contained demo never overwrites saved profiles
   std::filesystem::path tmp = to;
   tmp += L".tmp";
 #ifdef _WIN32
@@ -630,13 +676,13 @@ bool write_file_safe(const std::filesystem::path &to, const std::string &text) {
 void save_settings() {
   const Settings &s = g_settings;
   std::ostringstream f;
-  f << "# AnalogRX settings\nbands=" << s.bands << "\nlan=" << s.lan << "\nguided=" << s.guided << "\nauto_gate=" << s.auto_gate << "\npasses=" << s.passes
+  f << "# AnalogRX settings\nlanguage=" << s.language << "\nbands=" << s.bands << "\nlan=" << s.lan << "\nguided=" << s.guided << "\nauto_gate=" << s.auto_gate << "\npasses=" << s.passes
     << "\nvoice=" << s.voice << "\nvolume=" << s.volume << "\nrate=" << s.rate << "\npitch=" << s.pitch << "\nvoice_id=" << s.voice_id << "\nprecheck=" << s.precheck << "\ntiming_only=" << s.timing_only << "\nts_on=" << s.ts_on << "\nts_host=" << s.ts_host << "\nts_port=" << s.ts_port << "\nts_fps=" << s.ts_fps << "\nts_kbps=" << s.ts_kbps << "\nts_bars=" << s.ts_bars << "\nvcam_mask=" << s.vcam_mask << "\ntiming_wide=" << s.timing_wide << "\nportable=" << s.portable << "\ncall_laps=" << s.call_laps << "\nmsps=" << s.msps << "\ndiversity=" << s.diversity << "\nrepair=" << s.repair << "\noffset_tune=" << s.offset_tune << "\nacomb=" << s.acomb << "\nsmooth_lines=" << s.smooth_lines << "\ntwo_core=" << s.two_core << "\nhd=" << s.hd << "\nsharp_osd=" << s.sharp_osd << "\nusb3_recovery=" << s.usb3_recovery << "\ncomb=" << s.comb << "\nquick_mode=" << s.quick_mode << "\nquick_laps=" << s.quick_laps
     << "\nquick_time=" << s.quick_time << "\nquick_cap=" << s.quick_cap << "\npin_league=" << s.pin_league << "\nobs_on=" << s.obs_on << "\nobs_sources=" << s.obs_sources << "\nobs_url=" << s.obs_url << "\nobs_pass=" << s.obs_pass
     << "\nscene_pre=" << s.scene_pre << "\nscene_race=" << s.scene_race << "\nscene_results=" << s.scene_results
     << "\nrh_on=" << s.rh_on << "\nrh_url=" << s.rh_url << "\nrh_user=" << s.rh_user << "\nrh_pass=" << s.rh_pass << "\nrh_sync=" << s.rh_sync << "\nrh_skip=" << s.rh_skip
     << "\nrh_control=" << s.rh_control << "\nrh_mode=" << s.rh_mode << "\nnode_mode=" << s.node_mode << "\nnode_name=" << s.node_name
-    << "\nnodes=" << s.nodes << "\nlowlat_solo=" << s.lowlat_solo << "\n";
+    << "\nnodes=" << s.nodes << "\nlowlat_solo=" << s.lowlat_solo << "\nmax_fps=" << s.max_fps << "\n";
   write_file_safe(settings_path(), f.str());
 }
 
@@ -647,7 +693,9 @@ void load_settings() {
     const size_t eq = line.find('=');
     if (line.empty() || line[0] == '#' || eq == std::string::npos) continue;
     const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-    if (k == "bands") {
+    if (k == "language") {
+      if (v == "zh-CN" || v == "en") g_settings.language = v;
+    } else if (k == "bands") {
       std::string b;
       for (char c : std::string(kAllBands))
         if (v.find(c) != std::string::npos) b += c;
@@ -668,6 +716,8 @@ void load_settings() {
       g_settings.acomb = v == "1";
     } else if (k == "smooth_lines") {
       g_settings.smooth_lines = v == "1";
+    } else if (k == "max_fps") {
+      g_settings.max_fps = std::max(0, arx::parse_frame_limit(v));
     } else if (k == "two_core") {
       g_settings.two_core = v == "1";
     } else if (k == "hd") {
@@ -772,9 +822,10 @@ std::string settings_json() {
   const Settings &s = g_settings;
   auto b = [](bool v) { return v ? "true" : "false"; };
   std::ostringstream o;
-  o << "{\"bands\":[";
+  o << "{\"language\":" << q(s.language) << ",\"bands\":[";
   for (size_t i = 0; i < s.bands.size(); i++) o << (i ? "," : "") << "\"" << s.bands[i] << "\"";
   o << "],\"lan\":" << b(s.lan) << ",\"lan_active\":" << b(g_app.lan) << ",\"port\":" << g_feeds.port()
+    << ",\"max_fps\":" << s.max_fps
     << ",\"guided\":" << b(s.guided) << ",\"auto_gate\":" << b(s.auto_gate)
     << ",\"passes\":" << s.passes << ",\"voice\":" << b(s.voice)
     << ",\"volume\":" << s.volume << ",\"rate\":" << s.rate << ",\"pitch\":" << s.pitch << ",\"voice_id\":" << q(s.voice_id) << ",\"precheck\":" << q(s.precheck) << ",\"timing_only\":" << b(s.timing_only) << ",\"timing_wide\":" << b(s.timing_wide) << ",\"portable\":" << b(s.portable) << ",\"call_laps\":" << b(s.call_laps) << ",\"msps\":" << s.msps << ",\"diversity\":" << b(s.diversity) << ",\"repair\":" << b(s.repair) << ",\"offset_tune\":" << b(s.offset_tune) << ",\"acomb\":" << b(s.acomb) << ",\"smooth_lines\":" << b(s.smooth_lines) << ",\"two_core\":" << b(s.two_core) << ",\"hd\":" << b(s.hd) << ",\"sharp_osd\":" << b(s.sharp_osd) << ",\"usb3_recovery\":" << b(s.usb3_recovery) << ",\"comb\":" << b(s.comb) << ",\"quick_mode\":" << q(s.quick_mode)
@@ -798,6 +849,16 @@ void rh_apply();
 void apply_voice_settings();
 void apply_sample_rate();
 
+void apply_frame_limit(int fps) {
+  g_settings.max_fps = fps;
+  for (int i = 1; i <= kMaxSlots; ++i) g_frame_limit[i].set(fps);
+#ifdef _WIN32
+  g_lowlat.set_max_fps(fps);
+#endif
+  if (fps) KP_LOGI("video frame limit: %d fps", fps);
+  else KP_LOGI("video frame limit: off");
+}
+
 // {"bands":["R","F"],"lan":true}: partial updates, only the keys present
 void apply_settings(const std::string &body) {
   const size_t p = body.find("\"bands\":[");
@@ -809,6 +870,15 @@ void apply_settings(const std::string &body) {
     if (!b.empty()) g_settings.bands = b;  // at least one band stays on
   }
   Settings &s = g_settings;
+  if (jhas(body, "language")) {
+    const std::string language = jstr(body, "language");
+    if (language == "zh-CN" || language == "en") {
+      s.language = language;
+      // Posting the current language also reloads a manually edited catalog.
+      arx::i18n::load(g_app.web_dir, s.language);
+      refresh_window_title();
+    }
+  }
   if (jhas(body, "lan")) s.lan = jbool(body, "lan");
   if (jhas(body, "guided")) s.guided = jbool(body, "guided");
   if (jhas(body, "auto_gate")) {
@@ -1044,6 +1114,10 @@ void load_pilots() {
     g_vsrc[n] = col.size() >= 16 ? col[15] : "";
     g_ext[n] = !g_vsrc[n].empty();
     s->kind = col.size() >= 17 && col[16] == "hdzero" ? kp::Kind::Hdz : kp::Kind::Analog;
+    if (s->kind == kp::Kind::Hdz) {
+      s->mhz = hdz_channel_mhz(s->mhz);
+      s->channel = slot_channel(*s, "");
+    }
     g_shape[n] = col.size() >= 18 ? std::clamp(std::atoi(col[17].c_str()), 0, 2) : 0;
     s->cfg_seen = s->cfg_saved = g_timing.config_version(n);
     g_app.slots[n] = std::move(s);
@@ -1051,14 +1125,20 @@ void load_pilots() {
 }
 
 // ---------------------------------------------------------------- feeds
+void clear_slot_picture(int n) {
+  g_feeds.clear(n);
+  g_frame_limit[n].reset();
+}
+
 void publish_info(int n) {
   const Slot *s = g_app.slots[n].get();
   if (!s || parked(n)) {
-    g_feeds.clear(n);
+    clear_slot_picture(n);
     return;
   }
   arx::SlotInfo in;
   in.used = true;
+  if (g_settings.max_fps == 1) in.stale_ms = 1250;  // allow timing jitter at one picture per second
   in.name = s->name;
   in.mhz = s->mhz;
   in.channel = s->ch();
@@ -1069,12 +1149,29 @@ void publish_info(int n) {
   g_feeds.set_info(n, in);
 }
 
-// One picture of slot n (BGRX) to everyone who shows or sends it.
+// One picture of slot n (BGRX from capture, RGBA from the radio) to every output.
 // A 16:9 camera (g_wide): the picture is un-squeezed into the middle 3/4 of the frame's height, black above and
 // below, so every view, recording and output keeps its 4:3 size and shows the picture 16:9. (The Trackside stream
 // gets the squeezed picture and makes its own 16:9 frame from it.)
-void slot_frame(int n, const uint8_t *bgrx, int w, int h) {
-  const bool wide = n >= 1 && n <= kMaxSlots && g_wide[n].load(std::memory_order_relaxed) && w >= 2 && h >= 8;
+void slot_frame(int n, const uint8_t *bgrx, int w, int h, bool rgba = false) {
+  // Before colour conversion, resizing and JPEG work. The independent line
+  // sink still gets every row, and reception, timing and ELRS run continuously.
+  if (n < 1 || n > kMaxSlots || !g_frame_limit[n].accept()) return;
+  if (rgba) {
+    thread_local std::vector<uint8_t> converted;
+    const size_t px = static_cast<size_t>(w) * h;
+    converted.resize(px * 4);
+    const uint8_t *s = bgrx;
+    uint8_t *d = converted.data();
+    for (size_t i = 0; i < px; i++, s += 4, d += 4) {
+      d[0] = s[2];
+      d[1] = s[1];
+      d[2] = s[0];
+      d[3] = 0;
+    }
+    bgrx = converted.data();
+  }
+  const bool wide = g_wide[n].load(std::memory_order_relaxed) && w >= 2 && h >= 8;
   const uint8_t *pic = bgrx;
   if (wide) {
     thread_local std::vector<uint8_t> lb;
@@ -1114,18 +1211,7 @@ kp::FrameSink frame_sink(std::shared_ptr<std::atomic<int>> to) {
   return [to](const kp::Frame &f) {
     const int n = to->load();
     if (n < 1 || parked(n) || ext_video(n)) return;  // a warm spare: nobody watches it; or video from a USB device
-    thread_local std::vector<uint8_t> bgrx;
-    const size_t px = static_cast<size_t>(f.width) * f.height;
-    bgrx.resize(px * 4);
-    const uint8_t *s = f.data;
-    uint8_t *d = bgrx.data();
-    for (size_t i = 0; i < px; i++, s += 4, d += 4) {
-      d[0] = s[2];
-      d[1] = s[1];
-      d[2] = s[0];
-      d[3] = 0;
-    }
-    slot_frame(n, bgrx.data(), f.width, f.height);
+    slot_frame(n, f.data, f.width, f.height, true);
   };
 }
 
@@ -1176,9 +1262,9 @@ void lowlat_tick() {
 // The low latency window's caption: "Pilot 1 · R4 5865 MHz"
 std::string lowlat_title(int n) {
   const Slot *s = n >= 1 && n <= kMaxSlots ? g_app.slots[n].get() : nullptr;
-  if (!s) return "Low latency";
+  if (!s) return arx::i18n::tr("Low latency");
   const std::string ch = s->ch().empty() ? num(s->mhz, 0) + " MHz" : s->ch() + " " + num(s->mhz, 0) + " MHz";
-  return (s->name.empty() ? "Pilot " + std::to_string(n) : s->name) + "  ·  " + ch;
+  return (s->name.empty() ? arx::i18n::tr("Feed {0}", {{"0", std::to_string(n)}}) : s->name) + "  ·  " + ch;
 }
 
 // Capture devices: each slot with one runs it (re-opened 3 s after it fails or is unplugged).
@@ -1193,7 +1279,7 @@ void capture_tick() {
       if (!c.id().empty()) {
         KP_LOGI("pilot %d: USB video closed", i);
         c.stop();
-        if (active(i)) g_feeds.clear(i), publish_info(i);
+        if (active(i)) clear_slot_picture(i), publish_info(i);
       }
       if (!want.empty()) {
         KP_LOGI("pilot %d: video from USB device %s", i, capture_name(want).c_str());
@@ -1219,7 +1305,10 @@ void capture_tick() {
 // Race PC: slots fed by a feed node over the network (net_feed.h). The node is told who flies (name, channel),
 // tunes one of its adapters, and streams the pictures and gate levels; lap timing then runs here as usual.
 bool update_pilot(int n, const std::string &body);
-int add_pilot(const std::string &name, double mhz, const std::string &channel, int64_t pilot_id);
+int add_pilot(const std::string &name, double mhz, const std::string &channel, int64_t pilot_id, kp::Kind kind);
+kp::Kind video_kind(const std::string &body) {
+  return jstr(body, "system") == "hdzero" ? kp::Kind::Hdz : kp::Kind::Analog;
+}
 bool remove_pilot(int n);
 bool video_ok(int n);
 std::string slot_state(const Slot &s);
@@ -1233,7 +1322,7 @@ void net_tick() {
       if (!f.id().empty()) {
         KP_LOGI("pilot %d: feed node %s let go", i, f.id().c_str());
         f.stop(true);
-        if (active(i)) g_feeds.clear(i), publish_info(i);
+        if (active(i)) clear_slot_picture(i), publish_info(i);
       }
       if (!want.empty() && s) {
         KP_LOGI("pilot %d: video and timing from feed node %s", i, capture_name(want).c_str());
@@ -1283,10 +1372,9 @@ int node_feed(const std::string &key, const std::string &body) {
       node_gain(i, body);
       return i;
     }
-  const int n = add_pilot(nm, jnum(body, "mhz"), jstr(body, "channel"), 0);
+  const int n = add_pilot(nm, jnum(body, "mhz"), jstr(body, "channel"), 0, video_kind(body));
   if (n) {
     g_node_key[n] = key, g_node_idle[n] = 0;
-    set_slot_kind(n, jstr(body, "system") == "hdzero" ? kp::Kind::Hdz : kp::Kind::Analog);
     node_gain(n, body);
     KP_LOGI("feed node: slot %d to %s (%s)", n, key.c_str(), nm.c_str());
   }
@@ -1477,6 +1565,7 @@ bool warm_into(int i) {
   const bool pilot = cur && !parked(i);
   const std::string name = cur ? cur->name : "", channel = cur ? cur->channel : "";
   const double mhz = cur ? cur->mhz : 0;
+  const auto kind = cur ? cur->kind : kp::Kind::Analog;
   const int64_t pid = cur ? cur->pilot_id : 0;
   swap_slots(i, j);
   if (pilot) {
@@ -1485,11 +1574,15 @@ bool warm_into(int i) {
     g_parked[j] = true;
     s.name = name;
     s.pilot_id = pid;
-    if (mhz > 0 && mhz != s.mhz) {
-      s.mhz = mhz;
-      tune_slot(i);
-    }
-    s.channel = channel_name(s.mhz, channel);
+    s.kind = kind;
+    if (mhz > 0) s.mhz = mhz;
+    s.channel = slot_channel(s, channel);
+    // A spare may be idle, timing-only, or decoding the other system at
+    // exactly the requested frequency. Configure it before publishing it.
+    s.rx.status.clear();
+    s.gain_applied = g_timing.config(i).gain_db;
+    s.rx.radio->set_gain(s.gain_applied);
+    tune_slot(i);
     if (g_app.slots[j]) {
       g_app.slots[j]->name.clear();
       g_app.slots[j]->pilot_id = 0;
@@ -1601,7 +1694,7 @@ void park(int n, bool reset_gate) {
   if (!g_app.slots[n]) return;
   g_parked[n] = true;
   g_app.slots[n]->pilot_id = 0;
-  g_feeds.clear(n);
+  clear_slot_picture(n);
   g_timing.clear(n);
   if (reset_gate) {
     g_timing.set_config(n, arx::GateConfig{});
@@ -1659,7 +1752,7 @@ std::string clean_name(std::string s) {
 
 bool pilot_from_list(int64_t id, std::string &name, std::string &channel);  // (the league section)
 
-int add_pilot(const std::string &name, double mhz, const std::string &channel, int64_t pilot_id = 0) {
+int add_pilot(const std::string &name, double mhz, const std::string &channel, int64_t pilot_id, kp::Kind kind) {
   std::string nm = name, pch;
   if (pilot_id > 0 && !pilot_from_list(pilot_id, nm, pch)) pilot_id = 0;
   const int n = take_slot();  // a warm spare if there is one
@@ -1673,18 +1766,24 @@ int add_pilot(const std::string &name, double mhz, const std::string &channel, i
   Slot *s = g_app.slots[n].get();
   g_parked[n] = false;
   s->name = clean_name(nm);
-  if (s->name.empty()) s->name = "Pilot " + std::to_string(n);
+  if (s->name.empty()) s->name = arx::i18n::tr("Feed {0}", {{"0", std::to_string(n)}});
   s->pilot_id = pilot_id;
-  double f = mhz > 0 ? mhz : 5658;
+  const bool changed = s->kind != kind;
+  s->kind = kind;
+  double f = std::isfinite(mhz) && mhz > 5000 && mhz < 6100 ? mhz : 5658;
   if (s->kind == kp::Kind::Hdz && hdz_channel_mhz(f) != f) {  // an HDZero slot: Raceband only
     KP_LOGW("pilot %d: %.0f MHz is not a Raceband channel; HDZero slot moved to %.0f MHz", n, f, hdz_channel_mhz(f));
     f = hdz_channel_mhz(f);
   }
-  if (f != s->mhz) {
+  if (changed || f != s->mhz || (s->rx.radio && !s->rx.opening && s->rx.radio->is_idle())) {
     s->mhz = f;
+    s->rx.status.clear();
     tune_slot(n);
+    // A warm spare may have delivered one last frame between activation
+    // and the tune barrier, even if the new frequency has no transmitter.
+    if (!ext_video(n)) clear_slot_picture(n);
   }
-  s->channel = channel_name(s->mhz, channel);
+  s->channel = slot_channel(*s, channel);
   publish_info(n);
   save_pilots();
   assign_adapters();
@@ -1709,18 +1808,25 @@ bool update_pilot(int n, const std::string &body) {
     const std::string nm = clean_name(jstr(body, "name"));
     if (!nm.empty()) s->name = nm, s->pilot_id = jhas(body, "pilot_id") ? s->pilot_id : 0;  // typed: a guest
   }
-  if (jhas(body, "system")) {  // "analog" / "hdzero"
-    const bool changed = set_slot_kind(n, jstr(body, "system") == "hdzero" ? kp::Kind::Hdz : kp::Kind::Analog);
-    if (changed) publish_info(n);
-  }
-  if (jhas(body, "mhz")) {
-    double mhz = jnum(body, "mhz");
-    if (s->kind == kp::Kind::Hdz) mhz = hdz_channel_mhz(mhz);  // HDZero: Raceband only
-    if (mhz > 5000 && mhz < 6100 && mhz != s->mhz) {
-      s->mhz = mhz;
-      tune_slot(n);
+  if (jhas(body, "system") || jhas(body, "mhz")) {
+    const auto kind = jhas(body, "system") ? video_kind(body) : s->kind;
+    double mhz = jnum(body, "mhz", s->mhz);
+    if (!(mhz > 5000 && mhz < 6100)) mhz = s->mhz;
+    if (kind == kp::Kind::Hdz) mhz = hdz_channel_mhz(mhz);
+    const bool changed = s->kind != kind || s->mhz != mhz;
+    s->kind = kind;
+    s->mhz = mhz;
+    s->channel = slot_channel(*s, jhas(body, "channel") ? jstr(body, "channel") : s->channel);
+    if (changed) {
+      KP_LOGI("pilot %d: %s video on %s", n, kind == kp::Kind::Hdz ? "HDZero" : "analog", s->ch().c_str());
+      s->rx.status.clear();
+      update_wide(n);
+      tune_slot(n);  // invalidate previous callbacks before clearing the cached picture
+      if (!ext_video(n)) clear_slot_picture(n);
+#ifdef _WIN32
+      if (g_lowlat.slot() == n) g_lowlat.clear();
+#endif
     }
-    s->channel = channel_name(s->mhz, s->kind == kp::Kind::Hdz ? "" : jstr(body, "channel"));
   }
   if (jhas(body, "video")) {  // "" = from the adapter, else a capture device id
     const std::string v = jstr(body, "video");
@@ -1728,7 +1834,7 @@ bool update_pilot(int n, const std::string &body) {
       g_vsrc[n] = v;
       g_ext[n] = !v.empty();
       KP_LOGI("pilot %d: video from %s", n, v.empty() ? "the adapter" : capture_name(v).c_str());
-      g_feeds.clear(n);
+      clear_slot_picture(n);
       publish_info(n);
       tune_slot(n);  // the adapter: video again, or timing only
       capture_tick();
@@ -1917,32 +2023,6 @@ void tune_slot(int n) {
   } else {
     s->rx.radio->watch(s->mhz * 1e6, s->kind);
   }
-}
-
-// HDZero transmits on Raceband only (R1..R8): the nearest of those to mhz.
-double hdz_channel_mhz(double mhz) {
-  static const double r[8] = {5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917};
-  double best = r[0];
-  for (double f : r)
-    if (std::fabs(f - mhz) < std::fabs(best - mhz)) best = f;
-  return best;
-}
-
-// Slot n's video system (the Slots page's Analog / HDZero, or a quad profile's). HDZero moves the slot onto the
-// nearest Raceband channel. True if it changed (the radio retuned).
-bool set_slot_kind(int n, kp::Kind k) {
-  Slot *s = n >= 1 && n <= kMaxSlots ? g_app.slots[n].get() : nullptr;
-  if (!s) return false;
-  bool changed = s->kind != k;
-  s->kind = k;
-  if (k == kp::Kind::Hdz) {
-    const double f = hdz_channel_mhz(s->mhz);
-    if (f != s->mhz) s->mhz = f, s->channel = channel_name(f, ""), changed = true;
-  }
-  if (!changed) return false;
-  KP_LOGI("pilot %d: %s video on %s", n, k == kp::Kind::Hdz ? "HDZero" : "analog", s->ch().c_str());
-  tune_slot(n);
-  return true;
 }
 
 // How far apart (lowest to highest) the pilots on one adapter may be: ~64 MHz, or 76 MHz with the experimental
@@ -2200,7 +2280,7 @@ std::string usb_check_json() {
   if (!c.power.source.empty()) line << " | " << c.power.source;
   if (!c.power.plan.empty()) line << ", plan " << c.power.plan;
   if (!c.power.mode.empty()) line << ", mode " << c.power.mode;
-  line << " | " << g_settings.msps << " MS/s, USB 3 recovery " << (g_settings.usb3_recovery ? "on" : "off") << " | " << std::fixed
+  line << " | analog " << g_settings.msps << " MS/s, USB 3 recovery " << (g_settings.usb3_recovery ? "on" : "off") << " | " << std::fixed
        << std::setprecision(0) << secs << " s";
   o << "{\"ran\":" << (c.ran ? "true" : "false") << ",\"running\":" << (running ? "true" : "false")
     << ",\"seconds\":" << secs << ",\"left\":" << (running ? (c.t_end_ms - now) / 1000.0 : 0)
@@ -2229,6 +2309,7 @@ std::string usb_check_json() {
       << ",\"drops\":" << drops << ",\"last_fault\":" << q(fault) << "}";
     first = false;
     line << "\n  " << a.id << (kRx ? " (feed " : " (pilot ") << a.slot << ") USB " << (a.usb3 ? "3" : "2");
+    if (fs > 0) line << ", " << fs / 1e6 << " MS/s " << jstr(j, "kind");
     if (!a.controller.empty()) line << ", " << a.controller;
     if (!same) {
       line << ": adapter released during the check";
@@ -2261,6 +2342,7 @@ std::string state_json() {
     << ",\"platform\":\"linux\",\"headless\":" << (g_headless ? "true" : "false")
 #endif
     << ",\"sim\":" << (g_app.sim ? "true" : "false") << ",\"port\":" << g_feeds.port()
+    << ",\"max_fps\":" << g_settings.max_fps
     << ",\"lan\":" << (g_app.lan ? "true" : "false") << ",\"feed_error\":" << q(g_app.feed_error)
     << ",\"host\":" << q(g_settings.node_name.empty() ? host_name() : g_settings.node_name) << ",\"ips\":[" << ips_json() << "]"
     << ",\"usb_busy\":" << (g_app.usb_busy ? "true" : "false") << ",\"adapters\":[";
@@ -2283,6 +2365,7 @@ std::string state_json() {
     o << (i > 1 ? "," : "") << "{\"slot\":" << i << ",\"used\":" << (s ? "true" : "false");
     if (s) {
       const std::string &j = s->rx.status;
+      const auto output = g_frame_limit[i].stats();
       o << ",\"name\":" << q(s->name) << ",\"pilot_id\":" << s->pilot_id << ",\"mhz\":" << num(s->mhz) << ",\"channel\":" << q(s->ch())
         << ",\"system\":" << q(kp::kind_name(s->kind))
         << ",\"state\":" << q(slot_state(*s)) << ",\"error\":" << q(s->rx.error)
@@ -2294,6 +2377,7 @@ std::string state_json() {
         << ",\"share_note\":" << q(share_note(i)) << ",\"pin\":" << q(g_pin[i]) << ",\"video\":" << q(g_vsrc[i])
         << ",\"shape\":" << g_shape[i] << ",\"wide\":" << (g_wide[i].load() ? "true" : "false") << ",\"wide_signal\":" << num(jnum(j, "wide", -1), 0)
         << ",\"fps\":" << num(jnum(j, "fps"), 0) << ",\"lock\":" << num(jnum(j, "lock"), 2)
+        << ",\"output_fps\":" << num(output.fps, 1) << ",\"fps_skipped\":" << output.skipped
         << ",\"std\":" << q(jstr(j, "std")) << ",\"colour\":" << (jbool(j, "colour") ? "true" : "false")
         << ",\"gain_db\":" << num(s->gain_applied, 0) << ",\"url\":" << q(g_feeds.url(i))
         << ",\"ab\":{\"on\":" << (jbool(j, "combine") ? "true" : "false") << ",\"snr_a\":" << num(jnum(j, "snr_a", -99), 1)
@@ -2303,7 +2387,16 @@ std::string state_json() {
         if (s->kind == kp::Kind::Hdz)  // HDZero: its signal quality (EVM, more negative is better) and the gain it runs at
           o << ",\"hdz\":{\"evm\":" << num(jnum(j, "evm_db"), 1) << ",\"gain\":" << num(jnum(j, "gain_db", -1), 0)
             << ",\"level\":" << num(jnum(j, "level"), 0) << ",\"sync\":" << (jbool(j, "sync") ? "true" : "false")
-            << ",\"fc\":" << q(jstr(j, "fc")) << "}";
+            << ",\"fc\":" << q(jstr(j, "fc")) << ",\"msps\":" << num(jnum(j, "fs") / 1e6, 1)
+            << ",\"usb3\":" << (jbool(j, "usb3") ? "true" : "false")
+            << ",\"age_ms\":" << num(jnum(j, "frame_age_ms", -1), 0)
+            << ",\"frames\":" << num(jnum(j, "frames"), 0)
+            << ",\"frame_dropped\":" << num(jnum(j, "frame_dropped"), 0)
+            << ",\"input_gaps\":" << num(jnum(j, "input_gaps"), 0)
+            << ",\"usb_dropped\":" << num(jnum(j, "dropped"), 0)
+            << ",\"fe_dropped\":" << num(jnum(j, "fe_dropped"), 0)
+            << ",\"eq_dropped\":" << num(jnum(j, "eq_dropped"), 0)
+            << ",\"fault\":" << q(jstr(j, "last_fault")) << "}";
         o << ",\"glitches\":{\"restarts\":" << num(jnum(j, "restarts"), 0) << ",\"rephases\":" << num(jnum(j, "rephases"), 0)
           << ",\"lost\":" << num(jnum(j, "losses"), 0) << ",\"clicks\":" << num(jnum(j, "clicks_repaired"), 0) << ",\"mended\":" << num(jnum(j, "lines_kept"), 0) << "}";
     }
@@ -2333,7 +2426,7 @@ std::string state_json() {
     std::lock_guard<std::mutex> l(g_log.m);
     o << "]},\"log_seq\":" << g_log.seq << ",\"trackside\":" << g_live.status_json()
 #ifdef _WIN32
-    << ",\"vcam\":{\"supported\":true,\"error\":" << q(g_vcam.error()) << "}"
+    << ",\"vcam\":{\"supported\":" << (g_app.hdz_demo ? "false" : "true") << ",\"error\":" << q(g_vcam.error()) << "}"
 #else
     << ",\"vcam\":{\"supported\":false,\"error\":\"\"}"
 #endif
@@ -2346,7 +2439,8 @@ std::string state_json() {
 std::string log_json(uint64_t since) {
   std::lock_guard<std::mutex> l(g_log.m);
   std::ostringstream o;
-  o << "{\"seq\":" << g_log.seq << ",\"lines\":[";
+  if (since > g_log.seq) since = 0;
+  o << "{\"seq\":" << g_log.seq << ",\"debug\":" << (g_log.debug ? "true" : "false") << ",\"lines\":[";
   const uint64_t first = g_log.seq - g_log.lines.size() + 1;  // number of lines.front()
   bool comma = false;
   for (size_t i = 0; i < g_log.lines.size(); i++)
@@ -2405,6 +2499,7 @@ bool serve_file(const std::string &rel, std::string &type, std::string &out) {
 
 void vcam_apply() {  // only the cameras switched on are listed in other programs
 #ifdef _WIN32
+  if (g_app.hdz_demo) return;
   const uint32_t m = static_cast<uint32_t>(g_settings.vcam_mask);
   if (g_vcam.cameras(m)) {
     std::string on;
@@ -2448,12 +2543,26 @@ bool api(const std::string &method, const std::string &full, const std::string &
 
   // ---- pages and design system (web\)
   if (get && (path == "/" || path == "/index.html")) return serve_file("index.html", type, out);
+  if (get && path == "/feeds") return serve_file("index.html", type, out);
   if (get && slot_of("/pilot/")) return serve_file("pilot.html", type, out);  // OBS: one pilot's video
   if (get && path.compare(0, 4, "/ui/") == 0) {
     if (serve_file(path.substr(4), type, out)) return true;
     status = "404 Not Found";
     type = "text/plain";
     out = "not found\n";
+    return true;
+  }
+
+  if (path == "/api/elrs" || starts("/api/elrs/")) return g_elrs.api(method, path, body, status, out);
+  if (post && path == "/api/debug") {
+    const bool enabled = jbool(body, "enabled");
+    {
+      std::lock_guard<std::mutex> lock(g_log.m);
+      kp::set_log_debug(enabled);
+      g_log.debug = enabled;
+    }
+    KP_LOGI("debug logging %s", enabled ? "on" : "off");
+    out = enabled ? "{\"debug\":true}" : "{\"debug\":false}";
     return true;
   }
 
@@ -2496,12 +2605,12 @@ bool api(const std::string &method, const std::string &full, const std::string &
   if (get && path == "/api/uiver") {  // the pages' version: OBS sources reload themselves when it changes (an update)
     long long newest = std::numeric_limits<long long>::min();  // libstdc++'s file clock counts from 2174: times are negative
     std::error_code ec;
-    for (const auto &f : std::filesystem::directory_iterator(g_app.web_dir, ec)) {
+    for (const auto &f : std::filesystem::recursive_directory_iterator(g_app.web_dir, ec)) {
       const auto t = f.last_write_time(ec);
       if (!ec) newest = std::max<long long>(newest, static_cast<long long>(t.time_since_epoch().count()));
     }
     // + the OBS switch (the pages also hear it at once as an "obs" event; this catches a page that missed it)
-    out = std::string("{\"v\":") + q(std::string(kVersion) + "-" + std::to_string(newest)) + ",\"obs\":" + (g_settings.obs_sources ? "true" : "false") + "}";
+    out = std::string("{\"v\":") + q(std::string(kVersion) + "-" + std::to_string(newest) + "-" + g_settings.language) + ",\"obs\":" + (g_settings.obs_sources ? "true" : "false") + "}";
     return true;
   }
   if (get && path == "/api/log") {
@@ -2587,7 +2696,25 @@ bool api(const std::string &method, const std::string &full, const std::string &
     };
   } else if (path == "/api/settings") {
     fn = [&, post] {
-      if (post) apply_settings(body);
+      if (post) {
+        constexpr std::string_view key = "\"max_fps\"";
+        const std::string_view json(body);
+        for (auto pos = json.find(key); pos != json.npos; pos = json.find(key, pos + key.size())) {
+          const auto colon = json.find_first_not_of(" \t\r\n", pos + key.size());
+          if (colon == json.npos || json[colon] != ':') continue;  // a string value, not a key
+          const auto end = json.find_first_of(",}", colon);
+          const int fps = end != json.npos && json.find(key, pos + key.size()) == json.npos
+              ? arx::parse_frame_limit(json.substr(colon + 1, end - colon - 1)) : -1;
+          if (fps < 0) {
+            status = "400 Bad Request";
+            out = R"({"error":"max_fps must be an integer from 0 to 240"})";
+            return;
+          }
+          if (fps != g_settings.max_fps) apply_frame_limit(fps);
+          break;
+        }
+        apply_settings(body);
+      }
       out = settings_json();
     };
   } else if (post && (path == "/api/node/feed" || path == "/api/node/release")) {  // feed node: a race PC asks for a slot / lets it go
@@ -2613,7 +2740,7 @@ bool api(const std::string &method, const std::string &full, const std::string &
     };
   } else if (post && path == "/api/pilots") {
     fn = [&] {
-      const int s = add_pilot(jstr(body, "name"), jnum(body, "mhz"), jstr(body, "channel"), static_cast<int64_t>(jnum(body, "pilot_id")));
+      const int s = add_pilot(jstr(body, "name"), jnum(body, "mhz"), jstr(body, "channel"), static_cast<int64_t>(jnum(body, "pilot_id")), video_kind(body));
       if (!s) status = "409 Conflict";
       out = "{\"slot\":" + std::to_string(s) + "}";
     };
@@ -2693,8 +2820,12 @@ LRESULT CALLBACK engine_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     for (const auto &a : g_app.adapters) ids_after += a.id() + (a.superspeed ? "/3 " : "/2 ");
     std::istringstream ls(log);
     for (std::string line; std::getline(ls, line);) KP_LOGI("%s", line.c_str());
-    if (ids_after != ids_before)  // the 5 s rescan only speaks up when something changed
+    static bool first_scan = true;
+    if ((first_scan || !ids_before.empty()) && ids_after.empty() && !g_settings.timing_only)
+      KP_LOGW("adapters: none found");
+    else if (ids_after != ids_before)  // the 5 s rescan only speaks up when something changed
       KP_LOGI("adapters: %zu found (%s)", g_app.adapters.size(), ids_after.empty() ? "none" : ids_after.c_str());
+    first_scan = false;
     assign_adapters();
     return 0;
   }
@@ -2805,13 +2936,14 @@ int main(int argc_in, char **argv_in) {
   for (int i = 1; i < argc; i++) {
     const std::wstring a = argv[i];
     if (a == L"--sim" && i + 1 < argc) g_app.sim_files.push_back(narrow(argv[++i]));
+    else if (a == L"--hdzero-demo" && g_app.sim) g_app.hdz_demo = true;
     else if (a == L"--sim-adapters" && i + 1 < argc) g_app.sim_adapters = _wtoi(argv[++i]);
     else if (a == L"--sim-two-antennas") g_app.sim_two = true;
     else if (a == L"--sim-snr" && i + 1 < argc) g_app.sim_snr = _wtof(argv[++i]);
     else if (a == L"--port" && i + 1 < argc) g_app.port = _wtoi(argv[++i]);
     else if (a == L"--lan") g_app.lan = true;
     else if (a == L"--devtools") g_app.devtools = true;
-    else if (a == L"-v") kp::set_log_debug(true);
+    else if (a == L"-v") g_log.debug = true, kp::set_log_debug(true);
 #ifdef __linux__
     else if (a == L"--headless") g_app.force_headless = true;
 #endif
@@ -2840,10 +2972,11 @@ int main(int argc_in, char **argv_in) {
   }
 #endif
   g_app.web_dir = find_web_dir();
-  load_settings();
+  if (!g_app.hdz_demo) load_settings();
+  arx::i18n::load(g_app.web_dir, g_settings.language);
   KP_LOGI("%s %s %s: data in %s", kProduct, kVersion, g_app.sim ? "(simulated)" : "", narrow(data_dir().wstring()).c_str());
 #ifdef _WIN32
-  g_vcam.start(kProduct);
+  if (!g_app.hdz_demo) g_vcam.start(kProduct);
   vcam_apply();
   if (!g_app.sim) SetCurrentDirectoryW(data_dir().wstring().c_str());  // diagnostics (rec\) land there, not in Program Files
   _putenv_s("ARX_LUMA", g_settings.comb ? "comb" : "classic");
@@ -2857,6 +2990,7 @@ int main(int argc_in, char **argv_in) {
   kp::set_repair(g_settings.repair);
   kp::set_adaptive_comb(g_settings.acomb);
   kp::set_smooth_lines(g_settings.smooth_lines);
+  if (g_settings.max_fps) apply_frame_limit(g_settings.max_fps);
   kp::set_two_core_decode(g_settings.two_core);
   apply_voice_settings();
   if (g_settings.lan || g_settings.node_mode) g_app.lan = true;  // the setting (a feed node always), or --lan for this run
@@ -2902,9 +3036,15 @@ int main(int argc_in, char **argv_in) {
 #endif
   }
   try {
-    arx::sim::configure(g_app.sim_adapters, g_app.sim_files);
+    if (g_app.hdz_demo) {
+      g_app.sim_adapters = 1;
+      g_app.sim_files.clear();
+      g_app.sim_two = false;
+    }
+    arx::sim::configure(g_app.sim_adapters, g_app.sim_files, g_app.hdz_demo);
     arx::sim::set_two_antennas(g_app.sim_two, g_app.sim_snr);
-    KP_LOGI("sim: %d adapters, %zu transmitter recording(s)", g_app.sim_adapters, g_app.sim_files.size());
+    if (g_app.hdz_demo) KP_LOGI("HDZero 离线演示已启动，使用 R1 合成信号和模拟摇杆，不保存演示配置");
+    else KP_LOGI("sim: %d adapters, %zu transmitter recording(s)", g_app.sim_adapters, g_app.sim_files.size());
   } catch (const std::exception &e) {
     KP_LOGE("sim: %s", e.what());
   }
@@ -2924,8 +3064,13 @@ int main(int argc_in, char **argv_in) {
   static EngineLoop engine_loop(engine_proc);
   g_engine = &engine_loop;
 #endif
-  load_adapter_names();
-  load_pilots();
+  if (g_app.hdz_demo) {
+    add_pilot("HDZero", 5658, "R1", 0, kp::Kind::Hdz);
+    g_elrs.demo(1);
+  } else {
+    load_adapter_names();
+    load_pilots();
+  }
   for (int i = 1; i <= kMaxSlots; i++) publish_info(i);
   std::thread([] {  // the capture devices' names (slots that take their video from one)
     auto list = arx::list_capture_devices();
@@ -2940,6 +3085,13 @@ int main(int argc_in, char **argv_in) {
 #endif
 
   live_apply();
+  g_elrs.start(g_feeds
+#ifdef _WIN32
+    , [](int n, const arx::elrs::Snapshot &s, int mode, bool show) {
+        g_lowlat.sticks(n, s.channels, mode, s.live && show, s.demo);
+      }
+#endif
+  );
   g_feeds.set_handler(api);
   g_feeds.set_broadcast(g_settings.obs_sources);
   // feed node: each slot's gate levels and status for a race PC streaming it (/node/stream/N)
@@ -2996,10 +3148,20 @@ int main(int argc_in, char **argv_in) {
 #endif
   try {
     webview::webview w(g_app.devtools, nullptr);
-    w.set_title(std::string(kProduct) + " " + kVersion + (g_app.sim ? " (simulated adapters)" : ""));
+    w.set_title(main_window_title());
+    WindowTitleBinding title_binding([&w](const std::string &title) {
+      w.dispatch([&w, title] { w.set_title(title); });
+    });
     w.set_size(1440, 900, WEBVIEW_HINT_NONE);
 #ifdef _WIN32
     HWND top = static_cast<HWND>(w.window().value());
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    const HICON large_icon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
+    const HICON small_icon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    SendMessageW(top, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large_icon));
+    SendMessageW(top, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
     w.bind("arxFullscreen", [top](const std::string &) -> std::string {
       toggle_fullscreen(top);
       return g_fs.on ? "true" : "false";
@@ -3068,13 +3230,13 @@ int main(int argc_in, char **argv_in) {
     KP_LOGW("no window: running headless, the UI at http://localhost:%d/ in a browser", g_app.port);
     run_headless();
 #elif defined(_WIN32)
-    const std::string msg = std::string("The ") + kProduct + " window could not start (" + e.what() +
-                            ").\n\nIt needs the Microsoft Edge WebView2 Runtime, which Windows 11 includes. "
-                            "The UI is also at http://localhost:" + std::to_string(g_app.port) + "/ in any browser.";
-    MessageBoxA(nullptr, msg.c_str(), kProduct, MB_ICONERROR);
+    const std::string msg = arx::i18n::tr(
+        "The {product} window could not start ({error}).\n\nIt needs the Microsoft Edge WebView2 Runtime, which Windows 11 includes. The UI is also at {url} in any browser.",
+        {{"product", kProduct}, {"error", e.what()}, {"url", "http://localhost:" + std::to_string(g_app.port) + "/"}});
+    MessageBoxW(nullptr, widen(msg).c_str(), widen(kProduct).c_str(), MB_ICONERROR);
 #else
-    mac_alert(kProduct, std::string("The window could not start (") + e.what() + "). The UI is also at http://localhost:" +
-                            std::to_string(g_app.port) + "/ in any browser.");
+    mac_alert(kProduct, arx::i18n::tr("The window could not start ({error}). The UI is also at {url} in any browser.",
+        {{"error", e.what()}, {"url", "http://localhost:" + std::to_string(g_app.port) + "/"}}));
 #endif
     rc = 1;
   }
@@ -3102,5 +3264,6 @@ int main(int argc_in, char **argv_in) {
   g_vcam.stop();
 #endif
   g_feeds.stop();
+  g_elrs.stop();
   return rc;
 }

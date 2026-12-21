@@ -35,13 +35,13 @@ Type or paste each command and press **Enter**. Run them as **your normal user**
 ## 2. Get the source
 
 **Recommended: the release's source archive.** It already contains everything (kepyur, its submodules and the
-patches applied), so no git is needed. Replace `0.9.2.80` with the newest version on the
-[Releases](https://github.com/scerstt/PlayRX/releases) page:
+patches applied), so no git is needed. Replace `0.9.3.48` with the newest version on the
+[Releases](https://github.com/456dgd/PlayRX/releases) page.
 
 ```bash
 cd ~
-V=0.9.2.80
-wget https://github.com/scerstt/PlayRX/releases/download/v$V/playrx-source-$V.tar.gz
+V=0.9.3.48
+wget https://github.com/456dgd/PlayRX/releases/download/v$V/playrx-source-$V.tar.gz
 tar xzf playrx-source-$V.tar.gz
 cd playrx-source-$V
 ```
@@ -54,12 +54,9 @@ unpack it from your Downloads folder.)
 ```bash
 sudo apt install git
 cd ~
-git clone --recursive https://github.com/scerstt/PlayRX.git
+git clone https://github.com/456dgd/PlayRX.git
 cd PlayRX
-(cd third_party/kepyur && git apply ../../patches/kepyur-000*.patch)
-(cd third_party/kepyur/third_party/wifi-sdr && git fetch -q origin && git checkout -q 9433c1f && git apply ../../../../patches/wifi-sdr-000*.patch)
-(cd third_party/kepyur/third_party/wifi-sdr/external/devourer && git apply ../../../../../../patches/devourer-0001-windows-usb.patch)
-(cd third_party/kepyur/third_party/libusb && git apply ../../../../patches/libusb-0001-winusb-raw-io.patch)
+bash scripts/prepare-dependencies.sh
 ```
 
 ## 3. Install

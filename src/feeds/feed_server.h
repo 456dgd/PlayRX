@@ -31,6 +31,7 @@ struct SlotInfo {
   std::string name, channel;
   double mhz = 0;
   bool locked = false;
+  int stale_ms = 1000;
 };
 
 class FeedServer {
@@ -53,6 +54,9 @@ public:
   // Live events for the UI and overlays: /ws/events, one text message (JSON) per event, from any thread.
   // A client that connects gets the events from then on; the last few are kept for slow readers.
   void publish(const std::string &json);
+  // High-rate OSD telemetry is replaceable. A slow client gets only the
+  // latest state per slot, without evicting regular control events.
+  void publish_latest(int slot, std::string json);
 
   // Extra routes (the app's API and pages), tried before the built-in ones on the server's threads.
   // Return true when handled; fill status ("200 OK"), content type and body.
@@ -88,10 +92,12 @@ private:
   Handler _handler;
   struct Slot {
     std::mutex m;
+    std::mutex encoder;
     std::condition_variable cv;
     std::vector<uint8_t> bgrx;
     int w = 0, h = 0;
     uint64_t seq = 0;
+    uint64_t cleared = 0;
     int64_t t_ms = 0;
     std::vector<uint8_t> jpeg;  // of frame `jpeg_seq`, encoded on demand
     uint64_t jpeg_seq = 0;
@@ -123,6 +129,7 @@ private:
   std::condition_variable _ev_cv;
   std::deque<std::pair<uint64_t, std::string>> _ev;  // (number, message), the last 64
   uint64_t _ev_seq = 0;
+  std::pair<uint64_t, std::string> _latest[kMaxSlots + 1];
   int _port = 0;
   bool _lan = false;
   uintptr_t _listen = ~uintptr_t(0);

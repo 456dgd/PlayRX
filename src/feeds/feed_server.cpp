@@ -251,6 +251,8 @@ void FeedServer::stop() {
     threads.swap(_threads);
   }
   for (auto &sl : _slots) sl.cv.notify_all();
+  _ev_cv.notify_all();
+  _any_cv.notify_all();
   for (auto &t : threads)
     if (t.joinable()) t.join();
   WSACleanup();
@@ -293,7 +295,7 @@ void FeedServer::clear(int slot) {
     s.info = {};
     s.bgrx.clear();
     s.w = s.h = 0;
-    s.seq++;
+    s.cleared = ++s.seq;
   }
   s.cv.notify_all();
   notify_any();
@@ -301,19 +303,25 @@ void FeedServer::clear(int slot) {
 
 bool FeedServer::jpeg_of(int slot, uint64_t &seq, std::vector<uint8_t> &out) {
   Slot &s = _slots[slot];
+  // Serialize only readers. Multiple OBS and web views used to compress the
+  // same frame in parallel. The producer never waits on this mutex.
+  std::lock_guard<std::mutex> single(s.encoder);
   std::unique_lock<std::mutex> l(s.m);
-  if (s.bgrx.empty() || now_ms() - s.t_ms > 1000) return false;  // stale: treat as no signal
+  if (s.bgrx.empty() || now_ms() - s.t_ms > s.info.stale_ms) return false;
+  if (seq == s.seq) return true;  // the caller already sent this frame
   if (s.jpeg_seq != s.seq) {
     // encode outside the lock (the decoder thread must never wait on JPEG work)
-    std::vector<uint8_t> px = s.bgrx;
+    thread_local std::vector<uint8_t> px;
+    px = s.bgrx;
     const int w = s.w, h = s.h;
     const uint64_t sq = s.seq;
     l.unlock();
-    std::vector<uint8_t> j;
+    thread_local std::vector<uint8_t> j;
     if (!encode_jpeg(px.data(), w, h, 0.85f, j)) return false;
     l.lock();
+    if (sq <= s.cleared) return false;
     if (sq > s.jpeg_seq) {
-      s.jpeg = std::move(j);
+      s.jpeg.swap(j);
       s.jpeg_seq = sq;
     }
   }
@@ -400,7 +408,29 @@ void FeedServer::serve(uintptr_t sock) {
       ws_key.erase(ws_key.find_last_not_of(" \t") + 1);
     }
   }
-  if (!ws_key.empty() && ws_events) {
+  // Serial writes and verbose logging are local controls. Require a loopback
+  // peer and a non-simple header, so cross-origin form submissions cannot
+  // trigger them even when LAN viewing is enabled.
+  const bool control = method == "POST" &&
+      (path.starts_with("/api/elrs/") || path.starts_with("/api/debug"));
+  auto local_control = [&] {
+    sockaddr_in peer{};
+    socklen_t len = sizeof peer;
+    if (getpeername(s, reinterpret_cast<sockaddr *>(&peer), &len) != 0 ||
+        (ntohl(peer.sin_addr.s_addr) >> 24) != 127 || hdr_end == std::string::npos) return false;
+    std::string headers = req.substr(0, hdr_end + 2);
+    for (char &c : headers) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto has = [&](const std::string &name, const std::string &value) {
+      return headers.find("\r\n" + name + ": " + value + "\r\n") != std::string::npos ||
+             headers.find("\r\n" + name + ":" + value + "\r\n") != std::string::npos;
+    };
+    const auto port = ":" + std::to_string(_port);
+    return has("x-playrx", "1") && (has("host", "localhost" + port) || has("host", "127.0.0.1" + port));
+  };
+  if (control && !local_control()) {
+    send_response(s, "403 Forbidden", "application/json; charset=utf-8",
+                  R"({"ok":false,"error":"请在接收机本机的 Play RX 窗口或 localhost 页面操作。"})");
+  } else if (!ws_key.empty() && ws_events) {
     perf::name_thread("live events");
     serve_events(sock, ws_key);
   } else if (!ws_key.empty()) {
@@ -469,19 +499,22 @@ void FeedServer::serve_mjpeg(uintptr_t sock, int slot) {
   Watching w(_viewers);
   perf::name_thread("video MJPEG");
   while (!_stop) {
+    uint64_t observed;
     {
       // wait for a picture newer than the last one sent (or time out to keep the stream alive)
       std::unique_lock<std::mutex> l(sl.m);
       sl.cv.wait_for(l, std::chrono::milliseconds(250), [&] { return _stop || sl.seq != sent; });
+      observed = sl.seq;
     }
     if (_stop) break;
     uint64_t seq = 0;
     const bool live = jpeg_of(slot, seq, j);
     if (live && seq == sent) continue;
     if (!live) {
+      sent = observed;  // otherwise the empty slot would spin between keepalives
       if (now_ms() - last_send < 500) continue;  // no signal: a black frame twice a second
       j = blank();
-      seq = ~0ull - 1;
+      seq = observed;
     }
     char head[128];
     const int hn = std::snprintf(head, sizeof head, "--arxframe\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n",
@@ -596,7 +629,7 @@ void FeedServer::serve_ws(uintptr_t sock, const std::string &key, const std::vec
     }
     for (int n : slots) {
       if (obs && !_broadcast) break;  // the OBS switch is off: no pictures, nothing encoded for this page
-      uint64_t seq = 0;
+      uint64_t seq = sent[n];
       if (!jpeg_of(n, seq, j) || seq == sent[n]) continue;
       const uint8_t tag = static_cast<uint8_t>(n);
       if (!ws_send(s, 0x2, &tag, 1, j.data(), j.size())) return;
@@ -640,7 +673,7 @@ void FeedServer::serve_node(uintptr_t sock, int slot) {
       char in[256];
       if (::recv(s, in, sizeof in, 0) <= 0) break;
     }
-    uint64_t seq = 0;
+    uint64_t seq = sent;
     if (jpeg_of(slot, seq, j) && seq != sent) {
       if (!msg(1, j.data(), j.size())) break;
       sent = seq;
@@ -667,6 +700,15 @@ void FeedServer::publish(const std::string &json) {
     std::lock_guard<std::mutex> l(_ev_m);
     _ev.push_back({++_ev_seq, json});
     while (_ev.size() > 64) _ev.pop_front();
+  }
+  _ev_cv.notify_all();
+}
+
+void FeedServer::publish_latest(int slot, std::string json) {
+  if (slot < 1 || slot > kMaxSlots) return;
+  {
+    std::lock_guard<std::mutex> l(_ev_m);
+    _latest[slot] = {++_ev_seq, std::move(json)};
   }
   _ev_cv.notify_all();
 }
@@ -700,6 +742,8 @@ void FeedServer::serve_events(uintptr_t sock, const std::string &key) {
       _ev_cv.wait_for(l, std::chrono::milliseconds(250), [&] { return _stop || _ev_seq != seen; });
       for (const auto &[n, m] : _ev)
         if (n > seen) out.push_back(m);
+      for (const auto &[n, m] : _latest)
+        if (n > seen) out.push_back(m);
       seen = _ev_seq;
     }
     for (const std::string &m : out)
@@ -721,7 +765,7 @@ std::string FeedServer::slots_json() {
   for (int i = 1; i <= kMaxSlots; i++) {
     Slot &s = _slots[i];
     std::lock_guard<std::mutex> l(s.m);
-    const bool live = !s.bgrx.empty() && now_ms() - s.t_ms < 1000;
+    const bool live = !s.bgrx.empty() && now_ms() - s.t_ms <= s.info.stale_ms;
     o << (i > 1 ? "," : "") << "{\"slot\":" << i << ",\"used\":" << (s.info.used ? "true" : "false") << ",\"name\":\""
       << json_escape(s.info.name) << "\",\"channel\":\"" << json_escape(s.info.channel) << "\",\"mhz\":" << s.info.mhz
       << ",\"live\":" << (live ? "true" : "false") << ",\"locked\":" << (s.info.locked ? "true" : "false") << "}";

@@ -8,7 +8,9 @@
 //
 // One window, for one slot at a time. line() is called from the decoder threads; everything else from any thread.
 #pragma once
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -21,7 +23,7 @@ namespace arx {
 
 class LowLatWindow {
 public:
-  LowLatWindow() = default;
+  LowLatWindow();
   ~LowLatWindow();
   LowLatWindow(const LowLatWindow &) = delete;
   LowLatWindow &operator=(const LowLatWindow &) = delete;
@@ -29,9 +31,11 @@ public:
   // Show slot n (opens the window if it is closed). n = 0: close it.
   void show(int n, const std::string &title);
   void set_title(const std::string &title);  // "Pilot 1 · R4": the window's caption
+  void set_max_fps(int fps);  // 0: present as lines arrive. 1..240: coalesce lines until the next display time.
   int slot() const { return _slot.load(std::memory_order_relaxed); }  // 0 = closed (also after the user closes it)
   void line(int n, const kp::Line &l);  // a decoder thread: a line of slot n's picture
   void clear();                         // the picture to black (a new channel, no signal)
+  void sticks(int n, const std::array<int, 16> &channels, int mode, bool visible, bool demo);
   void set_wide(bool w) { _wide = w; }  // a 16:9 camera: its picture un-squeezed, black bars above and below
 
   struct Stats {
@@ -48,8 +52,10 @@ public:
 
 private:
   void run();  // the window's thread
+  void clear_locked();
 
   std::atomic<int> _slot{0};
+  std::atomic<int> _max_fps{0};
   std::atomic<bool> _wide{false};
   std::thread _th;
   std::atomic<bool> _quit{false}, _running{false};
@@ -59,21 +65,31 @@ private:
   // each field's newest lines (RGBA, W x active), written by line(); the window thread builds the picture from them
   // (each line in its own place, the line between it and the one above filled along edges: smooth lines)
   std::mutex _m;
+  struct Sticks {
+    float left_x, left_y, right_x, right_y;
+    float visible, aspect, demo, pad;
+  } _sticks{};
+  int _sticks_slot = 0;
+  bool _progressive = false;
   std::vector<uint8_t> _fld[2];
   std::vector<uint32_t> _stamp[2];  // the pass of its field each row came in with
   uint32_t _pass[2] = {1, 1};
   int _lastf = -1, _lastk = 0;
   struct Pend {
     int f, k;
+    uint64_t order;
+    double time;
   };
-  std::vector<Pend> _pend;  // lines in since the last frame
+  std::vector<Pend> _pend;   // at most one entry per display row
+  std::vector<int> _queued;  // 2 * k + f -> index in _pend, or -1
+  bool _repeated = false, _redraw = false;
+  std::chrono::steady_clock::time_point _last_line{};
   int _w = 0, _h = 0;
   bool _resized = false, _clear_req = false;
   uint32_t _since_signal = 0;
   std::string _title, _err;
   bool _title_dirty = false;
   uint64_t _lines = 0;
-  double _pend_old = 0;  // arrival of the oldest line not yet presented (0 = none)
   Stats _st;
 };
 

@@ -2,3 +2,4 @@
 /dist/
 /rec/
 *.cs16
+/tools/node_modules/

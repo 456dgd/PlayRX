@@ -34,6 +34,21 @@ constexpr int kGainBanks = 488;      // the gain controller's stretch: 100 ms at
 constexpr double kGainStart = 12;    // dB a watch starts at (upstream)
 constexpr double kTarget = 150, kLow = 85, kHigh = 260;  // rms of the samples, 12-bit ADC units (upstream rules.h)
 constexpr double kUp = 6, kDown = 18;                    // dB per change at most
+constexpr int kRecentFrameMs = 500;  // timing alone can lock to a VTX on an adjacent channel
+
+// Catch up in one step on overload. Dropping just one bank every time the queue fills can prevent the
+// decoder from ever seeing the ~8 ms of contiguous samples it needs to acquire the signal again.
+template <class Item, class Buffer>
+void trim_backlog(std::deque<Item> &q, std::vector<Buffer> &pool, Buffer Item::*member,
+                  size_t limit, std::atomic<uint64_t> &dropped) {
+  if (q.size() < limit) return;
+  dropped += q.size() - limit / 2;
+  while (q.size() > limit / 2) {
+    if (pool.size() < limit) pool.push_back(std::move(q.front().*member));
+    q.pop_front();
+  }
+  q.front().gap = true;
+}
 
 void boost(const char *what) {
 #ifdef __APPLE__
@@ -89,6 +104,7 @@ void Radio::stop_hdz() {
 
 void Radio::reset_hdz() {
   _hrs.reset();
+  _hinput_gaps = _hfdropped = _hedropped = 0;
   {
     std::lock_guard<std::mutex> l(_hfqm);
     for (auto &f : _hfq)
@@ -103,13 +119,14 @@ void Radio::reset_hdz() {
   }
   std::lock_guard<std::mutex> l(_m);
   _hstat = {};
+  _hframes = _hacquired = _hlost = 0;
+  _hlast_frame_ms = -1;
   _hfps = 0;
   _hosd = {};
 }
 
 void Radio::begin_watch_hdz() {
   start_hdz();
-  _hwatch++;
   _hg_pow = 0;
   _hg_banks = 0;
   _hg_skip = false;
@@ -119,7 +136,6 @@ void Radio::begin_watch_hdz() {
   _hgain_ref = _gain_db >= 0 ? _gain_db : 30;  // the gate's scale (AGC: as the default 30 dB)
   _hgain = std::min(kGainStart, _hgain_max);
   _hgain_status = _hgain;
-  _hlast_frame_ms = -1;
   _hlevel_rms = 0;
   _lv_comp_db = _lv_comp_next = static_cast<float>(_hgain_ref - _hgain);
   _lv_comp_delay = 0;
@@ -163,26 +179,28 @@ void Radio::hdz_gain(const Bank &b) {
 }
 
 void Radio::handle_watch_hdz(Bank &b) {
+  lowlat_thread();
   double req;
   {
     std::lock_guard<std::mutex> l(_m);
     req = _req_hz;
   }
   if (std::fabs(b.centre_hz + b.shift_hz - req) > 1e3 || b.fs != 40e6) return;  // from before the retune
+  const bool gap = _hrs && (b.seq != _hnext_seq || b.gen != _fe_gen || b.shift_hz != _hrs_shift);
+  if (gap) ++_hinput_gaps;
   if (!_hrs || b.shift_hz != _hrs_shift) {
     // the carrier sits at shift_hz (requested - hardware centre) in the samples
     _hrs = std::make_unique<hdz::Resampler>(b.shift_hz);
     _hrs_shift = b.shift_hz;
-    _hwatch++;
     KP_LOGI("radio: HDZero, carrier at %+.3f MHz of the centre %.1f MHz", b.shift_hz / 1e6, b.centre_hz / 1e6);
   } else if (b.gen != _fe_gen) {
     std::string why;
     if (_rx) why = _rx->status().last_fault;
-    KP_LOGW("radio: stream restarted (gen %u, %s), HDZero front end keeps going", b.gen, why.c_str());
+    KP_LOGW("radio: HDZero stream restarted (gen %u, %s), resynchronizing", b.gen, why.c_str());
   }
   _fe_gen = b.gen;
+  _hnext_seq = b.seq + 1;
   unpack16(b.data, _hiq);
-  unpack(b, _iq);                   // the spectrum (measure) and a recording
   measure(b);
   hdz_gain(b);
   std::vector<std::complex<float>> y;
@@ -198,12 +216,8 @@ void Radio::handle_watch_hdz(Bank &b) {
   y.resize(_hrs->process(_hiq.data(), pairs, y.data()));
   {
     std::lock_guard<std::mutex> l(_hfqm);
-    if (_hfq.size() >= kHdzFeQueue) {  // the front end is behind: drop the oldest block (it re-locks), never wait
-      if (_hfpool.size() < 2 * kHdzFeQueue) _hfpool.push_back(std::move(_hfq.front().y));
-      _hfq.pop_front();
-      _hfdropped++;
-    }
-    _hfq.push_back(HBlock{std::move(y), _hwatch, _hrs_shift, b.t_s});
+    trim_backlog(_hfq, _hfpool, &HBlock::y, _lowlat ? kHdzFeQueue / 2 : kHdzFeQueue, _hfdropped);
+    _hfq.push_back(HBlock{std::move(y), _epoch_seen, _hrs_shift, b.t_s, gap});
   }
   _hfqcv.notify_one();
 }
@@ -213,8 +227,10 @@ void Radio::hdz_frontend_loop() {
   arx::perf::name_thread(_tag + " hdz front end");
   std::shared_ptr<hdz::FrontEnd> fe;  // shared with the batches the equalizer thread still holds
   uint64_t watch = 0;
-  double busy = 0;
-  int64_t t0 = now_ms();
+  double busy = 0, shift = 0;
+  int64_t t0 = now_ms(), report = t0;
+  uint64_t last_gaps = 0;
+  bool locked = false;
   while (!_hquit && !_stop) {
     HBlock blk;
     bool have = false;
@@ -229,14 +245,15 @@ void Radio::hdz_frontend_loop() {
     }
     if (!have && fe) {  // 200 ms without samples: not watching HDZero now (or the stream stalled)
       fe.reset();
-      std::lock_guard<std::mutex> l(_m);
-      _hstat = {};
     }
-    if (have) {
+    if (have && blk.watch == _mode_epoch) {
+      lowlat_thread();
       const auto ta = std::chrono::steady_clock::now();
-      if (!fe || blk.watch != watch) {
+      if (!fe || blk.watch != watch || blk.shift != shift) {
         fe = std::make_shared<hdz::FrontEnd>(blk.shift, kAvgCycles, 1);
+        if (blk.watch != watch) last_gaps = 0, locked = false;
         watch = blk.watch;
+        shift = blk.shift;
       }
       std::vector<hdz::EqIn> syms;
       {
@@ -247,30 +264,53 @@ void Radio::hdz_frontend_loop() {
         }
       }
       syms.clear();
-      fe->push_sync(blk.y.data(), blk.y.size(), syms);
+      // Around 5 symbols per bank. Reserve before pushing to avoid copying partially filled EqIn objects.
+      if (syms.capacity() < 8) syms.reserve(8);
+      if (blk.gap) fe->sync_gap(syms);
+      // Skip the FIR tail from before the break. The next lock recovers the oscillator's arbitrary phase.
+      const size_t skip = blk.gap ? std::min<size_t>(hdz::Resampler::TAPS, blk.y.size()) : 0;
+      fe->push_sync(blk.y.data() + skip, blk.y.size() - skip, syms);
       busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
+      const bool ready = !syms.empty() && watch == _mode_epoch;
       {
         std::lock_guard<std::mutex> l(_heqm);
-        if (syms.empty()) {
+        if (!ready) {
           if (_hepool.size() < kHdzEqQueue) _hepool.push_back(std::move(syms));
         } else {
-          if (_heq.size() >= kHdzEqQueue) {  // the equalizer is behind: drop the oldest batch, never wait
-            _hepool.push_back(std::move(_heq.front().syms));
-            _heq.pop_front();
-            _hedropped++;
-            if (!_heq.empty()) _heq.front().gap = true;
-          }
-          _heq.push_back(HBatch{fe, std::move(syms), false, blk.t_s});
+          trim_backlog(_heq, _hepool, &HBatch::syms, _lowlat ? kHdzEqQueue / 2 : kHdzEqQueue, _hedropped);
+          _heq.push_back(HBatch{fe, std::move(syms), false, blk.t_s, watch});
         }
       }
-      _heqcv.notify_one();
+      if (ready) _heqcv.notify_one();
       std::lock_guard<std::mutex> l(_hfqm);
       if (_hfpool.size() < 2 * kHdzFeQueue) _hfpool.push_back(std::move(blk.y));
     }
     const int64_t t = now_ms();
+    if (t - report >= 100) {
+      report = t;
+      bool changed = false;
+      {
+        std::lock_guard<std::mutex> l(_m);
+        if (watch == _mode_epoch) {
+          _hstat = fe ? fe->status() : hdz::Status{};
+          const bool picture = _hstat.locked && _hlast_frame_ms >= 0 && t - _hlast_frame_ms < kRecentFrameMs;
+          if (picture != locked) {
+            changed = true;
+            locked = picture;
+            if (locked) ++_hacquired;
+            else ++_hlost;
+          }
+        }
+      }
+      if (changed) KP_LOGI("radio: HDZero signal: %s", locked ? "locked" : "searching");
+    }
     if (t - t0 >= 1000) {
+      const uint64_t in = _hinput_gaps, front = _hfdropped, eq = _hedropped;
+      if (in + front + eq > last_gaps)
+        KP_LOGW("radio: HDZero gaps: input %llu front end %llu equalize %llu",
+                (unsigned long long)in, (unsigned long long)front, (unsigned long long)eq);
+      last_gaps = in + front + eq;
       std::lock_guard<std::mutex> l(_m);
-      if (fe) _hstat = fe->status();
       _hfload = busy / ((t - t0) / 1000.0);
       busy = 0;
       t0 = t;
@@ -283,28 +323,38 @@ void Radio::hdz_equalize_loop() {
   arx::perf::name_thread(_tag + " hdz decode");
   std::vector<uint8_t> rgbx(static_cast<size_t>(hdz::W) * hdz::H * 4);
   std::vector<std::vector<hdz::EqIn>> done;  // batches the equalizer gave back
-  uint64_t frames_at = _hframes;
+  uint64_t watch = 0, frames_at = 0;
   double busy = 0;
   int64_t t0 = now_ms();
   uint64_t link_packets = 0;
-  const void *link_fe = nullptr;
+  std::weak_ptr<hdz::FrontEnd> link_fe;
   double t_in = 0;  // when the samples of the batch in hand arrived
   // a frame's picture stream -> pixels -> the FrameSink (on this thread: ~1.5 ms a frame). Low latency: in strips of
   // 10 picture rows (80 lines) as they are equalized, each line at once to the LineSink (as two fields of 360 lines,
   // the way analog's come), the whole frame to the FrameSink with its last strip.
   const hdz::FrontEnd::FrameFn on_cells = [&](const uint8_t *cells, size_t n, int row0, int row1) {
+    if (watch != _mode_epoch || _stop) return;
     hdz::decode_rows(cells, n, rgbx.data(), row0, row1);
-    if (_lines && _lowlat.load(std::memory_order_relaxed))
+    if (_lines && _lowlat.load(std::memory_order_relaxed)) {
+      std::lock_guard<std::mutex> delivery(_delivery);
+      if (watch != _mode_epoch || _stop) return;
       for (int y = 8 * row0; y < 8 * row1; y++) {
         Line ln{rgbx.data() + static_cast<size_t>(y) * hdz::W * 4, hdz::W, y / 2, (y & 1) ? 0 : 1, hdz::H / 2, nullptr};
         ln.t_s = t_in;
         _lines(ln);
       }
+    }
     if (row1 != hdz::ROWS) return;
-    _hframes++;
-    if (_frames) _frames(Frame{rgbx.data(), hdz::W, hdz::H, nullptr});
+    {
+      std::lock_guard<std::mutex> delivery(_delivery);
+      if (watch != _mode_epoch || _stop) return;
+      if (_frames) _frames(Frame{rgbx.data(), hdz::W, hdz::H, nullptr});
+    }
     std::lock_guard<std::mutex> l(_m);
-    _hlast_frame_ms = now_ms();
+    if (watch == _mode_epoch) {
+      ++_hframes;
+      _hlast_frame_ms = now_ms();
+    }
   };
   while (!_hquit && !_stop) {
     HBatch b;
@@ -316,16 +366,23 @@ void Radio::hdz_equalize_loop() {
         _heq.pop_front();
       }
     }
-    if (b.fe) {
+    if (b.fe && b.watch == _mode_epoch) {
+      lowlat_thread();
+      if (b.watch != watch) {
+        watch = b.watch;
+        frames_at = 0;
+        t0 = now_ms();
+        busy = 0;
+      }
       const auto ta = std::chrono::steady_clock::now();
       if (b.gap) b.fe->equalize_gap();  // symbols are missing: the frame in progress is dropped
       done.clear();
       b.fe->set_strips(_lowlat.load(std::memory_order_relaxed) ? 10 : 0);
       t_in = b.t_s;
       b.fe->equalize(std::move(b.syms), on_cells, done);  // (it keeps the batch a few rounds)
-      if (const hdz::Osd &o = b.fe->osd(); o.packets != link_packets || b.fe.get() != link_fe) {
+      if (const hdz::Osd &o = b.fe->osd(); o.packets != link_packets || link_fe.expired()) {
         std::lock_guard<std::mutex> l(_m);
-        _hosd = o, link_packets = o.packets, link_fe = b.fe.get();
+        if (watch == _mode_epoch) _hosd = o, link_packets = o.packets, link_fe = b.fe;
       }
       busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
       b.fe.reset();
@@ -335,10 +392,11 @@ void Radio::hdz_equalize_loop() {
     }
     const int64_t t = now_ms();
     if (t - t0 >= 1000) {
-      const uint64_t f = _hframes;
       std::lock_guard<std::mutex> l(_m);
-      _hfps = static_cast<float>((f - frames_at) * 1000.0 / (t - t0));
-      frames_at = f;
+      if (watch == _mode_epoch) {
+        _hfps = static_cast<float>((_hframes - frames_at) * 1000.0 / (t - t0));
+        frames_at = _hframes;
+      }
       _heload = busy / ((t - t0) / 1000.0);
       busy = 0;
       t0 = t;
@@ -349,22 +407,28 @@ void Radio::hdz_equalize_loop() {
 // The status's watch part while watching HDZero (under _m): the keys the analog watch has, for the UI, and HDZero's own.
 void Radio::status_hdz(std::ostream &o) {
   // the front end's lock is its timing alone (it also comes and goes on a transmitter a channel away): locked
-  // here means a picture, frames in the last second too
-  const bool locked = _hstat.locked && _hfps > 0;
+  // here means a picture, with a recent frame (a one-second FPS snapshot can be stale).
   const int64_t age = _hlast_frame_ms < 0 ? -1 : now_ms() - _hlast_frame_ms;
+  const bool locked = _hstat.locked && age >= 0 && age < kRecentFrameMs;
+  const auto finite = [](double value) { return std::isfinite(value) ? value : 0.; };
   o << ",\"video\":{\"locked\":" << (locked ? "true" : "false") << ",\"lock\":" << (locked ? 1 : 0)
-    << ",\"std\":\"HDZero\",\"fps\":" << _hfps << ",\"acquisitions\":0,\"losses\":0,\"rephases\":0"
+    << ",\"std\":\"HDZero\",\"fps\":" << (locked ? _hfps : 0) << ",\"acquisitions\":" << _hacquired
+    << ",\"losses\":" << _hlost << ",\"rephases\":0"
     << ",\"clicks_repaired\":0,\"lines_kept\":0,\"colour\":true,\"hdz\":true"
-    << ",\"sync\":" << (_hstat.locked ? "true" : "false") << ",\"carrier_hz\":" << _hstat.carrier_hz
-    << ",\"clock_ppm\":" << _hstat.clock_ppm << ",\"evm_db\":" << _hstat.evm_db << ",\"frames\":" << _hstat.frames
-    << ",\"dropped\":" << _hstat.dropped << ",\"frame_age_ms\":" << age << "}";
-  o << ",\"antennas\":{\"combine\":false,\"snr_a\":0,\"snr_b\":0,\"snr_c\":0,\"b_share\":0,\"a_fade\":0,\"rescued\":0,"
+    << ",\"sync\":" << (_hstat.locked ? "true" : "false") << ",\"carrier_hz\":" << finite(_hstat.carrier_hz)
+    << ",\"clock_ppm\":" << finite(_hstat.clock_ppm) << ",\"evm_db\":" << finite(_hstat.evm_db) << ",\"frames\":" << _hframes
+    << ",\"frame_dropped\":" << _hstat.dropped << ",\"frame_age_ms\":" << age << "}";
+  o << ",\"antennas\":{\"combine\":false,\"snr_a\":" << finite(_hstat.ant_snr_db[0])
+    << ",\"snr_b\":0,\"snr_c\":0,\"b_share\":0,\"a_fade\":0,\"rescued\":0,"
        "\"coherence\":0}";
   o << ",\"hdz\":{\"fe_load\":" << _hfload << ",\"eq_load\":" << _heload << ",\"fe_dropped\":" << _hfdropped.load()
-    << ",\"eq_dropped\":" << _hedropped.load() << ",\"gain_db\":" << _hgain_status << ",\"level\":" << _hlevel_rms;
+    << ",\"eq_dropped\":" << _hedropped.load() << ",\"input_gaps\":" << _hinput_gaps.load()
+    << ",\"gain_db\":" << _hgain_status << ",\"level\":" << _hlevel_rms;
   std::string fc;  // the flight controller's name as the VTX sends it ("BTFL"): bytes off the air
-  for (int i = 1; i < 5 && _hosd.have_status; i++)
-    if (_hosd.status[i] > 0x20 && _hosd.status[i] < 0x7f) fc += static_cast<char>(_hosd.status[i]);
+  for (int i = 1; i < 5 && _hosd.have_status && locked; i++) {
+    const uint8_t c = _hosd.status[i];
+    if (c > 0x20 && c < 0x7f && c != '"' && c != '\\') fc += static_cast<char>(c);
+  }
   o << ",\"link_packets\":" << _hosd.packets << ",\"fc\":\"" << fc << "\",\"vtx_temp\":" << int(_hosd.status[6]) << "}";
 }
 

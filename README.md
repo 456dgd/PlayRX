@@ -1,5 +1,13 @@
 # Play RX
 
+**Play RX 中文版 v0.9.3.48** · [下载正式版](https://github.com/456dgd/PlayRX/releases/latest) · [更新记录](CHANGELOG.md) · [使用说明](使用说明.md)
+
+新增 HDZero 离线演示、ELRS 串口摇杆与对频、最高帧率设置和中文诊断日志。无网卡时，解压 Windows 便携包并运行 `HDZero-Demo.cmd`。本版在 Windows 上通过模拟信号验证，未实测无线接收和实体对频。
+
+在 **设置 → 版本与更新** 查看版本说明或手动检查。本机主界面每天自动检查一次本仓库的正式版，可关闭。发现新版后点击顶栏提示前往 GitHub 下载。旧版需先手动升级一次。
+
+[HDZero 与 ELRS 接线](docs/HDZERO-ELRS-ZH.md) · [修改翻译](docs/LOCALIZATION-ZH.md) · [Windows 编译](docs/BUILD-WINDOWS-ZH.md) · [验证记录](docs/VALIDATION-ZH.md) · [上游项目](https://github.com/scerstt/PlayRX)
+
 Analog 5.8 GHz FPV video on a PC or Mac, received with cheap **RTL8812BU USB Wi-Fi adapters** used as
 software-defined radios. Each adapter receives one transmitter; Play RX decodes the picture and shows it in its
 window, as OBS sources, as streams for FPV Trackside and (on Windows) as webcams for other programs.
@@ -82,14 +90,11 @@ up or the log shows `decode` near 100%:
 Windows 10 or 11, 64-bit, with the Microsoft Edge WebView2 Runtime (part of Windows 11 and most Windows 10 PCs).
 
 1. Download `PlayRX-Setup-<version>.exe` from [Releases](../../releases).
-2. Run it. The installer isn't code-signed, so Windows SmartScreen may say *Windows protected your PC*: click
-   **More info → Run anyway**.
-3. Plug the adapters in **before** installing and leave **Set up the USB adapters now** ticked. Play RX drives
-   the adapters itself through libusb, so they need Windows' generic **WinUSB** driver instead of their Wi-Fi
-   driver. The installer sets that up for every RTL8812BU plugged in. A new adapter later: Start menu →
-   **Play RX - Set up adapters**. (By hand instead: [Zadig](https://zadig.akeo.ie/) → Options → List All Devices,
-   pick the adapter, WinUSB, Replace Driver.) An adapter set to WinUSB no longer works as a Wi-Fi card until its
-   vendor driver is reinstalled in Device Manager.
+2. The installer is unsigned. Check the download against the release's `SHA256SUMS.txt` before running it.
+3. This Windows build uses the **WinUSB** driver for compatible RTL8812BU video adapters. Set it up manually
+   with [Zadig](https://zadig.akeo.ie/) → Options → List All Devices. Select the dedicated video adapter and
+   choose WinUSB. Keep the USB-TTL module's serial driver. An adapter set to WinUSB cannot be used for
+   Wi-Fi until its vendor driver is reinstalled.
 4. Start Play RX, add a feed per transmitter on the **Feeds** page, and the pictures appear on **Live**.
 
 Settings, feeds and adapter names are kept in `%APPDATA%\Play RX`. Uninstalling leaves them.
@@ -101,14 +106,11 @@ macOS and Linux: the scripts in the guides above build from source for you.
 In an [MSYS2](https://www.msys2.org) **UCRT64** shell:
 
 ```bash
-git clone --recursive https://github.com/scerstt/PlayRX.git && cd PlayRX
-scripts/setup-msys2.sh            # GCC, CMake, Ninja, libusb, webview, NSIS (once)
-scripts/build-libusb.sh           # libusb with WinUSB RAW_IO, needed for 40 MS/s (once; optional at 20 MS/s)
-# kepyur is used unchanged upstream plus the patches in patches/ (see patches/README.md):
-(cd third_party/kepyur && git apply ../../patches/kepyur-000*.patch)
-(cd third_party/kepyur/third_party/wifi-sdr && git fetch -q origin && git checkout -q 9433c1f && git apply ../../../../patches/wifi-sdr-000*.patch)
-(cd third_party/kepyur/third_party/wifi-sdr/external/devourer && git apply ../../../../../../patches/devourer-0001-windows-usb.patch)
-(cd third_party/kepyur/third_party/libusb && git apply ../../../../patches/libusb-0001-winusb-raw-io.patch)
+git clone https://github.com/456dgd/PlayRX.git
+cd PlayRX
+bash scripts/setup-msys2.sh
+bash scripts/prepare-dependencies.sh   # skip for the complete source tarball
+bash scripts/build-libusb.sh      # WinUSB RAW_IO for 40 MS/s on Windows
 cmake -S . -B build -G Ninja
 cmake --build build
 ```

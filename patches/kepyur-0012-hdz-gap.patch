@@ -1,0 +1,17 @@
+diff --git a/native/dsp/hdz/frontend.h b/native/dsp/hdz/frontend.h
+--- a/native/dsp/hdz/frontend.h
++++ b/native/dsp/hdz/frontend.h
+@@ -71,6 +71,13 @@ class FrontEnd {
+   // then; the batches it is done with are appended to `done`, for reuse. equalize_gap: batches were lost on the way.
+   // A front end fed by push_sync is only ever fed that way; status() belongs to push_sync's thread.
+   void push_sync(const std::complex<float> *y, size_t n, std::vector<EqIn> &out, const std::complex<float> *y_b = nullptr);
++  // push_sync thread only: samples were lost. Start acquisition after the break without reallocating
++  // the ring. Queue the unlock in order, so the equalizer can discard the partial frame on its own thread.
++  void sync_gap(std::vector<EqIn> &out) {
++    locked_ = false;
++    acq_from_ = ny_;
++    out.emplace_back().kind = EqIn::Unlock;
++  }
+   int antennas() const { return ants_; }
+   // Low latency: a frame's rows go to on_frame every `rows` of them (8 lines each), with the symbol that completes
+   // them, and what is left with its last; 0 (the default): the whole frame then. The equalizer's side.

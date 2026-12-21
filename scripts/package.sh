@@ -8,13 +8,15 @@ BUILD="$ROOT/build"
 VERSION=$(tr -d ' \r\n' < "$ROOT/VERSION")
 WDI="$ROOT/build/wdi/wdi-simple.exe"
 command -v makensis >/dev/null || { echo "makensis not found: pacman -S mingw-w64-ucrt-x86_64-nsis" >&2; exit 1; }
-cmake --build "$BUILD" --target PlayRX PlayLeagueCam
+cmake --build "$BUILD" --target PlayRX PlayRX_sim PlayLeagueCam
 
-stage="$ROOT/dist/stage/PlayRX"
+[[ $VERSION =~ ^[0-9]+(\.[0-9]+){3}$ ]] || { echo "Invalid version" >&2; exit 1; }
+stage="$ROOT/dist/stage/PlayRX-$VERSION"
 rm -rf "$stage"
 mkdir -p "$stage/web" "$stage/licenses"
 cp "$BUILD/PlayRX.exe" "$BUILD/PlayLeagueCam.dll" "$BUILD/libusb-1.0.dll" "$BUILD/libwinpthread-1.dll" "$stage/"
-cp "$ROOT"/web/*.html "$ROOT"/web/*.js "$ROOT"/web/*.css "$stage/web/"
+cp "$BUILD/PlayRX_sim.exe" "$ROOT/scripts/HDZero-Demo.cmd" "$ROOT/docs/HDZERO-ELRS-ZH.md" "$stage/"
+cp -r "$ROOT/web/." "$stage/web/"
 cp "$ROOT/NOTICE.txt" "$stage/"
 cp "$ROOT/LICENSE" "$stage/licenses/GPL-2.0.txt"
 cp "$ROOT/third_party/kepyur/third_party/libusb/COPYING" "$stage/licenses/LGPL-2.1-libusb.txt"
@@ -33,6 +35,6 @@ if [ -f "$WDI" ]; then
   extra+=(-DDRIVER)
 fi
 out="$ROOT/dist/PlayRX-Setup-$VERSION.exe"
-makensis -V2 -DPRODUCT="Play RX" -DEXE="PlayRX.exe" -DKEY="PlayRX" -DVERSION="$VERSION" \
+makensis -INPUTCHARSET UTF8 -V2 -DPRODUCT="Play RX" -DEXE="PlayRX.exe" -DKEY="PlayRX" -DVERSION="$VERSION" \
   -DSTAGE="$(cygpath -w "$stage")" -DOUTFILE="$(cygpath -w "$out")" "${extra[@]}" "$(cygpath -w "$ROOT/installer/app.nsi")"
 echo "built $out ($(du -h "$out" | cut -f1))"

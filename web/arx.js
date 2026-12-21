@@ -1,3 +1,5 @@
+import {t as tr, html as uiHtml, markup, diagnostic, initLanguage} from './i18n.js';
+await initLanguage();
 // AnalogRX shared helpers (app, OBS pages, overlays).
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -158,10 +160,10 @@ export function ask(o) {
   return new Promise(resolve => {
     const bg = document.createElement('div');
     bg.className = 'ask-bg';
-    bg.innerHTML = `<div class="ask" role="dialog" aria-modal="true"><h3>${esc(o.title || 'Are you sure?')}</h3>
-      ${o.text ? `<p>${o.text}</p>` : ''}${o.input != null ? `<input class="input" data-a-in value="${esc(o.input)}" maxlength="60" style="width:100%;margin-bottom:var(--s3)">` : ''}<div class="row" style="justify-content:flex-end">
-      <button class="btn btn-ghost" data-a="no">${esc(o.cancel || 'Cancel')}</button>
-      <button class="btn ${o.danger ? 'btn-danger' : 'btn-primary'}" data-a="yes">${esc(o.ok || 'OK')}</button></div></div>`;
+    bg.innerHTML = uiHtml`<div class="ask" role="dialog" aria-modal="true"><h3>${esc(o.title || tr('Are you sure?'))}</h3>
+      ${o.text ? uiHtml`<p>${o.text}</p>` : ''}${o.input != null ? uiHtml`<input class="input" data-a-in value="${esc(o.input)}" maxlength="60" style="width:100%;margin-bottom:var(--s3)">` : ''}<div class="row" style="justify-content:flex-end">
+      <button class="btn btn-ghost" data-a="no">${esc(o.cancel || tr('Cancel'))}</button>
+      <button class="btn ${o.danger ? 'btn-danger' : 'btn-primary'}" data-a="yes">${esc(o.ok || tr('OK'))}</button></div></div>`;
     // with o.input: a text box, and the answer is its text (false when cancelled or left empty)
     const inp = () => bg.querySelector('[data-a-in]');
     const yes = () => (inp() ? inp().value.trim() || false : true);
@@ -177,9 +179,9 @@ export function ask(o) {
 export async function copy(text) {
   try {
     await navigator.clipboard.writeText(text);
-    toast('Copied ' + text);
+    toast(tr('Copied ') + text);
   } catch {
-    prompt('Copy this:', text);
+    prompt(tr('Copy this:'), text);
   }
 }
 
@@ -196,6 +198,19 @@ export function fit(canvas) {
 
 export const cssVar = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
+// A signal change invalidates the last visible picture and any JPEG still
+// decoding, even when no frame will arrive on the new frequency.
+export function videoSource(canvas, source) {
+  if (canvas.dataset.source === source) return;
+  canvas.dataset.source = source;
+  clearPicture(canvas);
+}
+function clearPicture(canvas) {
+  if (!canvas.dataset.at) return;
+  canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+  delete canvas.dataset.at;
+}
+
 // Live video over one WebSocket for any number of pilots: each message is [slot byte][JPEG]. Draws each
 // picture into the canvas `canvasFor(slot)` returns (CSS object-fit: contain sizes it). Reconnects on its own.
 // Returns {close()}.
@@ -203,20 +218,21 @@ export const cssVar = n => getComputedStyle(document.documentElement).getPropert
 // decoded for nobody; it comes back when shown. (OBS pages: the OBS switch, at the app's end.)
 export function video(slots, canvasFor) {
   let ws = null, closed = false;
-  const busy = new Set();  // slots with a decode in flight: newer pictures replace, never queue
   const paused = () => !OBS_PAGE && document.hidden;
   function open() {
     if (closed || ws || paused()) return;
     const me = ws = new WebSocket(`ws://${location.host}/ws/feed?slots=${slots.join(',')}${OBS_PAGE ? '&obs=1' : ''}`);
     ws.binaryType = 'arraybuffer';
-    ws.onmessage = async e => {
-      const slot = new Uint8Array(e.data, 0, 1)[0];
-      if (busy.has(slot)) return;
+    // Keep at most one pending JPEG per slot. A slow decoder picks up the
+    // freshest arrival immediately, without waiting for another whole frame.
+    const pending = new Map();
+    async function decode(slot, {data, source}) {
       const c = canvasFor(slot);
-      if (!c) return;
-      busy.add(slot);
+      if (!c || !c.isConnected || c.closest('[hidden]') || source !== c.dataset.source) return;
+      let bmp;
       try {
-        const bmp = await createImageBitmap(new Blob([new Uint8Array(e.data, 1)], {type: 'image/jpeg'}));
+        bmp = await createImageBitmap(new Blob([new Uint8Array(data, 1)], {type: 'image/jpeg'}));
+        if (closed || ws !== me || canvasFor(slot) !== c || source !== c.dataset.source || paused() || obsOff) return;
         // Analog video is 4:3: the decoder's 720 x 480 (or 576) has non-square pixels. Draw it 4:3, at about the
         // size it is shown (480 lines for small tiles, up to 1080 for full screen / an OBS 1080p source), with
         // high-quality scaling, so the picture is the right shape and the browser's stretch doesn't soften it.
@@ -228,9 +244,20 @@ export function video(slots, canvasFor) {
         g.imageSmoothingQuality = 'high';
         g.drawImage(bmp, 0, 0, w, h);
         c.dataset.at = performance.now();  // when a picture last arrived (the Live page: "weak", not "no", signal)
-        bmp.close();
       } catch { /* a torn frame */ }
-      busy.delete(slot);
+      finally { bmp?.close(); }
+    }
+    ws.onmessage = async e => {
+      if (closed || ws !== me || obsOff || e.data.byteLength < 2) return;
+      const slot = new Uint8Array(e.data, 0, 1)[0];
+      let next = {data:e.data, source:canvasFor(slot)?.dataset.source};
+      if (pending.has(slot)) { pending.set(slot, next); return; }
+      while (next && !closed && ws === me && !obsOff) {
+        pending.set(slot, null);
+        await decode(slot, next);
+        next = pending.get(slot);
+      }
+      pending.delete(slot);
     };
     ws.onclose = () => {
       if (ws === me) ws = null;
@@ -243,8 +270,16 @@ export function video(slots, canvasFor) {
     ws = null;
   };
   document.addEventListener('visibilitychange', vis);
+  // A socket can remain connected while RF samples stop completely.
+  const expiry = setInterval(() => {
+    const now = performance.now();
+    for (const slot of slots) {
+      const c = canvasFor(slot);
+      if (c?.dataset.at && now - Number(c.dataset.at) > 1500) clearPicture(c);
+    }
+  }, 250);
   open();
-  return {close() { closed = true; ws?.close(); document.removeEventListener('visibilitychange', vis); }};
+  return {close() { closed = true; clearInterval(expiry); ws?.close(); document.removeEventListener('visibilitychange', vis); }};
 }
 
 // Multi-select dropdown (design system .dd): a button that opens a list of checkboxes.
@@ -254,15 +289,15 @@ export function video(slots, canvasFor) {
 export function multiSelect(host, o) {
   let sel = new Set(o.selected);
   host.classList.add('dd');
-  host.innerHTML = `<button type="button" class="dd-btn"></button><div class="dd-menu" role="listbox">
-    ${o.options.map(x => `<label class="dd-item"><input type="checkbox" class="check" value="${esc(x.value)}">
-      <span class="dd-label">${esc(x.label)}</span>${x.hint ? `<span class="dd-hint">${esc(x.hint)}</span>` : ''}</label>`).join('')}
+  host.innerHTML = uiHtml`<button type="button" class="dd-btn"></button><div class="dd-menu" role="listbox">
+    ${o.options.map(x => uiHtml`<label class="dd-item"><input type="checkbox" class="check" value="${esc(x.value)}">
+      <span class="dd-label">${esc(x.label)}</span>${x.hint ? uiHtml`<span class="dd-hint">${esc(x.hint)}</span>` : ''}</label>`).join('')}
     <div class="dd-foot"><button type="button" class="btn btn-sm btn-ghost" data-all>Select all</button>
       <button type="button" class="btn btn-sm btn-ghost" data-none>Clear</button></div></div>`;
   const btn = $('.dd-btn', host), boxes = $$('input', host);
   const label = () => {
     const names = o.options.filter(x => sel.has(x.value)).map(x => x.label);
-    return o.summary ? o.summary([...sel], names) : names.join(', ') || 'None';
+    return o.summary ? o.summary([...sel], names) : names.join(', ') || tr('None');
   };
   const render = () => {
     boxes.forEach(b => {
@@ -351,13 +386,13 @@ export function parseCsv(text) {
   return rows;
 }
 // A printable report (black on white) in a hidden frame: the print dialog offers Save as PDF.
-export function printReport(title, html) {
+export function printReport(title, reportHtml) {
   const f = document.createElement('iframe');
   f.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0';
   document.body.append(f);
   const d = f.contentDocument;
   d.open();
-  d.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>
+  d.write(uiHtml`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>
     @page { margin: 14mm; }
     body { font: 10.5pt "Segoe UI", system-ui, sans-serif; color: #111; margin: 0; }
     h1 { font-size: 18pt; margin: 0 0 2pt; } h2 { font-size: 12.5pt; margin: 16pt 0 5pt; break-after: avoid; }
@@ -368,7 +403,7 @@ export function printReport(title, html) {
     td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
     tr { break-inside: avoid; }
     .foot { margin-top: 18pt; color: #888; font-size: 8pt; }
-  </style></head><body>${html}<div class="foot">${esc(title)} · printed ${new Date().toLocaleString()}</div></body></html>`);
+  </style></head><body>${reportHtml}<div class="foot">${esc(title)} · printed ${new Date().toLocaleString()}</div></body></html>`);
   d.close();
   setTimeout(() => { f.contentWindow.focus(); f.contentWindow.print(); setTimeout(() => f.remove(), 60000); }, 250);
 }

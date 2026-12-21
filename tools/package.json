@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "scripts": {
+    "build:icon": "node build-icon.cjs",
+    "check:ui": "node check-ui.cjs",
+    "check:behavior": "node check-behavior.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}

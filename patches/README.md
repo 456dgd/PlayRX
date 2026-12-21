@@ -11,9 +11,12 @@ fresh checkout (after `git submodule update --init --recursive`):
 | `devourer-0001-windows-usb.patch` | `third_party/kepyur/third_party/wifi-sdr/external/devourer` | synchronous EP0 writes, retries, circuit breaker |
 | `libusb-0001-winusb-raw-io.patch` | `third_party/kepyur/third_party/libusb` | WinUSB RAW_IO (Windows only) |
 
-    cd third_party/kepyur && git apply ../../patches/kepyur-000*.patch
-    cd third_party/wifi-sdr && git fetch origin && git checkout 9433c1f && git apply ../../../../patches/wifi-sdr-000*.patch
-    cd external/devourer && git apply ../../../../../../patches/devourer-0001-windows-usb.patch
-    cd ../../../libusb && git apply ../../../../patches/libusb-0001-winusb-raw-io.patch
+    bash scripts/prepare-dependencies.sh
+
+Run this from the project root. The script recognizes prepatched USB dependencies.
+`kepyur-0010-hdzero.patch` supplies the HDZero decoder for the pinned kepyur revision.
+`kepyur-0012-hdz-gap.patch` lets the decoder invalidate the affected frame when
+ordered input or equalizer data is missing. Re-run the script after upgrading to
+restore either missing patch in an otherwise matching tree.
 
 Regenerate one after changing that code: `git -C <submodule> diff --ignore-submodules > patches/<name>.patch`.

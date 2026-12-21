@@ -3,12 +3,16 @@
 <head>
 <meta charset="utf-8">
 <title>Pilot feed</title>
+<link rel="icon" type="image/svg+xml" href="/ui/icon.svg">
+<link rel="alternate icon" href="/ui/icon.ico">
 <link rel="stylesheet" href="/ui/arx.css">
+<link rel="stylesheet" href="/ui/elrs.css">
 </head>
 <!-- OBS Browser Source: one pilot slot's video with a name tag and lap counter.
      /pilot/N            video + name + laps
      /pilot/N?name=0     no name tag      ?laps=0  no lap counter
-     ?slot=1             also the slot number in the name tag (off by default: in a race it reads like a position) -->
+     ?slot=1             also the slot number in the name tag (off by default: in a race it reads like a position)
+     ?osd=0              hide ELRS sticks    ?osd=only  sticks on transparent background, no video -->
 <body class="broadcast">
 <div class="bc-pilot">
   <canvas id="v"></canvas>
@@ -17,24 +21,44 @@
   <div class="bc-tag hidden" id="tag"><span class="n hidden" id="n"></span><span class="nm" id="nm"></span><span class="ch" id="ch"></span></div>
 </div>
 <script type="module">
-import {$, get, secs, every, video} from '/ui/arx.js';
+import {$, get, secs, every, video, videoSource, events} from '/ui/arx.js';
+import {elrsEvent, stickOverlay} from '/ui/elrs.js';
+import {t, translateShell} from '/ui/i18n.js';
+translateShell();
+document.title = t('Pilot feed');
 const slot = Number(location.pathname.split('/').filter(Boolean).pop()) || 1;
 const opt = new URLSearchParams(location.search);
-// the video over a WebSocket (reconnects by itself; any number of OBS sources can run side by side)
-video([slot], () => $('#v'));
-$('#n').textContent = slot;
-$('#n').classList.toggle('hidden', opt.get('slot') !== '1');
-every(500, async () => {
-  const [slots, race] = await Promise.all([get('/api/slots'), get('/api/race')]);
-  const s = slots[slot - 1], r = race.pilots[slot - 1];
-  $('#tag').classList.toggle('hidden', !s.used || opt.get('name') === '0');
-  $('#nm').textContent = s.name;
-  $('#ch').textContent = s.channel;
-  $('#ns').classList.toggle('hidden', !s.used || s.live);
-  const showLaps = s.used && opt.get('laps') !== '0' && (r.laps > 0 || race.running);
-  $('#laps').classList.toggle('hidden', !showLaps);
-  if (showLaps) $('#laps').innerHTML = r.laps ? `LAP ${r.laps}<small>${secs(r.last_s)}</small>` : 'LAP 0';
-});
+const osd = opt.get('osd');
+if (osd !== '0') {
+  const host = $('.bc-pilot');
+  if (osd === 'only') {
+    host.replaceChildren();
+    host.classList.add('osd-only');
+  }
+  stickOverlay(n => n === slot ? host : null);
+  events(e => { if (e.type === 'elrs' && e.slot === slot) elrsEvent(e); });
+}
+if (osd !== 'only') {
+  // the video over a WebSocket (reconnects by itself; any number of OBS sources can run side by side)
+  video([slot], () => $('#v'));
+  $('#n').textContent = slot;
+  $('#n').classList.toggle('hidden', opt.get('slot') !== '1');
+  every(500, async () => {
+    const [slots, race] = await Promise.all([get('/api/slots'), get('/api/race')]);
+    const s = slots[slot - 1], r = race.pilots[slot - 1];
+    videoSource($('#v'), s.used ? String(s.mhz) : 'off');
+    $('#tag').classList.toggle('hidden', !s.used || opt.get('name') === '0');
+    $('#nm').textContent = s.name;
+    $('#ch').textContent = s.channel;
+    $('#ns').classList.toggle('hidden', !s.used || s.live);
+    const showLaps = s.used && opt.get('laps') !== '0' && (r.laps > 0 || race.running);
+    $('#laps').classList.toggle('hidden', !showLaps);
+    if (showLaps) {
+      $('#laps').textContent = t('LAP {0}', [r.laps]);
+      if (r.laps) { const time = document.createElement('small'); time.textContent = secs(r.last_s); $('#laps').append(time); }
+    }
+  });
+}
 </script>
 </body>
 </html>

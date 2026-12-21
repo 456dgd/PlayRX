@@ -5,6 +5,7 @@
 // safe without locks: odd while the writer copies, even when the picture is whole (the reader copies and checks
 // the number did not move).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace arx::vcam {
@@ -22,8 +23,10 @@ struct Header {
   uint32_t active;         // a pilot is in the slot (0: show "no video")
   int64_t written_ms;      // GetTickCount64() of the last picture: stale ones show "no video"
   char name[48];           // the pilot (UTF-8), for the "no video" card
-  uint32_t reserved[8];
+  volatile long text_seq;
+  char no_video[28];
 };
+static_assert(sizeof(Header) == 112 && offsetof(Header, text_seq) == 80);
 constexpr uint64_t kBytes = sizeof(Header) + static_cast<uint64_t>(kMaxW) * kMaxH * 4;
 
 inline void name_of(int slot, wchar_t *out, int n) {  // "Local\PlayLeagueVCam3"

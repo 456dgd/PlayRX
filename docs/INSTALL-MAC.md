@@ -86,7 +86,7 @@ You don't need to install anything else with brew by hand: the build script runs
 **Recommended: the release's source archive.** It already contains everything (kepyur, its submodules and the
 patches applied), so no git is needed.
 
-1. Open [Releases](https://github.com/scerstt/PlayRX/releases) and download **`playrx-source-<version>.tar.gz`** (the newest).
+1. Open [Releases](https://github.com/456dgd/PlayRX/releases) and download **`playrx-source-<version>.tar.gz`** (the newest).
 2. Unpack it into your home folder:
 
 ```bash
@@ -102,12 +102,9 @@ Finder also works; it unpacks into Downloads. Then use that folder below.)
 
 ```bash
 cd ~
-git clone --recursive https://github.com/scerstt/PlayRX.git
+git clone https://github.com/456dgd/PlayRX.git
 cd PlayRX
-(cd third_party/kepyur && git apply ../../patches/kepyur-000*.patch)
-(cd third_party/kepyur/third_party/wifi-sdr && git fetch -q origin && git checkout -q 9433c1f && git apply ../../../../patches/wifi-sdr-000*.patch)
-(cd third_party/kepyur/third_party/wifi-sdr/external/devourer && git apply ../../../../../../patches/devourer-0001-windows-usb.patch)
-(cd third_party/kepyur/third_party/libusb && git apply ../../../../patches/libusb-0001-winusb-raw-io.patch)
+bash scripts/prepare-dependencies.sh
 ```
 
 ## 5. Build
